@@ -31,6 +31,7 @@
 - Reserved keywords are now correctly allowed as identifiers for several declarations
 - The DLS will no longer report `error` objects in dead code
 - Made the DocumentSymbol request wait for available isolated analysis, removing some cases where clients could cache an empty result
+- Fixed some cases where you would not get the full sets of definitions of a composite object when you goto-def/ref/impl/decl to it
 
 ## 0.9.22
 - Fixed an issue in server logging where the large allocations could be made by debug prints even at lower debug levels
