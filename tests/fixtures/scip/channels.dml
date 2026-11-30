@@ -18,3 +18,5 @@ template counter {
 template counted is counter {
     param threshold default limit;
 }
+
+typedef struct { counter_t value; } sample_t;

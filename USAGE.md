@@ -181,6 +181,8 @@ DML symbol kinds are mapped to SCIP `SymbolInformation.Kind` as follows:
 - `Method` — Method
 - `Class` — Template
 - `TypeAlias` — Typedef
+- `Type` — Anonymous struct, layout, or bitfields type
+- `Field` — Member of a struct, layout, or bitfields type (not a device register field)
 - `Object` — All composite objects (Device, Bank, Register, Field, Group, Port, Connect, Attribute, Event, Subdevice, Implement)
 - `Interface` — Interface
 
@@ -235,10 +237,9 @@ Descriptor suffixes follow the SCIP standard:
 
 #### Local Symbols
 
-Method arguments and method-local variables use SCIP local symbols of the form
-`local <name>_<id>`, where `<id>` is a sequential counter scoped to each
-source file (starting at 0). Local symbols are scoped to a single document
-and are not navigable across files.
+Method arguments and method-local variables use SCIP `local` symbols. Their IDs
+are meaningful only within one document; references within that document reuse
+the declaration's ID.
 
 #### Occurrence Roles
 
@@ -280,11 +281,21 @@ implements `foo` with its own definition of `method a`, then `b.a` will carry
 an `is_implementation` relationship to `foo.a`. This lets consumers identify
 which method version is the active override and navigate the override chain.
 
-`implement` and `interface` objects whose name matches an extern typedef
-(following the DML convention `<name>_interface_t`) emit an
-`is_type_definition` relationship on the object's `SymbolInformation` pointing
-to the typedef symbol. A reference occurrence at the object's name span is also
-emitted, linking the declaration site to the underlying interface type.
+#### Type Navigation
+
+Following the [SCIP schema](https://github.com/scip-code/scip/blob/main/scip.proto),
+a written type name is a reference occurrence of the typedef symbol (`sample_t#`).
+By contrast, a variable declared `session sample_t sample;` defines `sample.`:
+its `is_type_definition` relationship points to `sample_t#`. This lets consumers
+distinguish “find references to `sample_t`” from “go to the type of `sample`”.
+
+Field accesses reference the resolved member, such as `sample_t#value.`, not
+every field named `value`. Anonymous aggregate types use their source spans as
+identities and own their field symbols. Type targets and member references come
+from device analysis; the exporter does not invent definitions for built-in or
+unresolved types. When DLS binds an `interface` or `implement` object to its
+interface typedef, the index includes both the type edge and a reference at the
+object name.
 
 #### File Symbols and Imports
 

@@ -25,3 +25,13 @@ attribute enabled;
 event tick;
 hook(uint64) changed;
 in each counted { param threshold = 3; }
+
+session sample_t sample;
+session telemetry_interface_t reading;
+session struct { counter_t value; } snapshot;
+method copy_value(sample_t input) {
+    sample.value = reading.value;
+    snapshot.value = sample.value;
+    local sample_t copy = input;
+    sample.value = copy.value;
+}

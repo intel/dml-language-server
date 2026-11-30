@@ -33,6 +33,7 @@ use crate::analysis::structure::objects::{
 use crate::analysis::structure::toplevel::{ObjectDecl, StatementSpec};
 use crate::analysis::symbols::{DMLSymbolKind, SymbolSource};
 use crate::analysis::templating::objects::DMLNamedMember;
+use crate::analysis::templating::types::{direct_members, TypeUse};
 use crate::analysis::reference::Reference;
 use crate::analysis::{DeviceAnalysis, LocationSpan};
 use crate::analysis::IsolatedAnalysis;
@@ -56,10 +57,6 @@ pub type FileImportData = HashMap<CanonPath, Vec<(ZeroSpan, CanonPath)>>;
 /// and consumed by the relationship-extraction pass to resolve
 /// both source and target symbols from actual emitted data.
 pub type SpanSymbolMap = HashMap<ZeroSpan, String>;
-
-/// Map from extern typedef name to its SCIP symbol string.
-/// Used to resolve implement/interface → underlying type references.
-type ExternTypedefMap = HashMap<String, String>;
 
 /// Extract relationship data from DeviceAnalysis semantic models.
 ///
@@ -788,6 +785,7 @@ fn emit_method(
 
         *local_counter += 1;
         let arg_sym = make_local_symbol(&arg_name_str.val, *local_counter);
+        span_map.insert(arg_name_str.span, arg_sym.clone());
 
         let mut arg_occ = Occurrence::new();
         arg_occ.range = span_to_scip_range(&arg_name_str.span);
@@ -820,7 +818,6 @@ fn process_file(
     canon_map: &HashMap<&Path, PathBuf>,
     import_data: Option<&FileImportData>,
     span_map: &mut SpanSymbolMap,
-    extern_typedef_map: &mut ExternTypedefMap,
 ) -> (PathBuf, FileData) {
     let file_path: PathBuf = analysis.path.clone().into();
     let mut file_data = FileData::default();
@@ -888,8 +885,12 @@ fn process_file(
         occ.enclosing_range = span_to_scip_range(&typedef.object.span);
         file_data.add_occurrence(occ);
 
-        if typedef.is_extern {
-            extern_typedef_map.insert(typedef_name.clone(), sym.clone());
+        span_map.insert(typedef.object.name.span, sym.clone());
+        for member in direct_members(&typedef.typed).into_iter().flatten() {
+            if let Some(name) = &member.name {
+                emit_term_symbol(&DMLObjectCommon { name: name.clone(), span: member.span },
+                                 ScipSymbolKind::Field, "field", &mut namespace, &mut file_data, span_map);
+            }
         }
 
         let mut sym_info = SymbolInformation::new();
@@ -934,34 +935,36 @@ fn process_file(
 }
 
 // ---------------------------------------------------------------------------
-// Implement/Interface → extern typedef resolution
+// Type member declarations
 // ---------------------------------------------------------------------------
 
-/// Recursively walk a `StatementSpec` tree and collect the name span
-/// and object name of every `implement` or `interface` composite object.
-fn collect_impl_iface_from_spec(
-    spec: &StatementSpec,
-    results: &mut Vec<(ZeroSpan, String)>,
-) {
-    for obj_decl in &spec.objects {
-        let comp = &obj_decl.obj;
-        if comp.comp_kind() == CompObjectKind::Implement
-            || comp.comp_kind() == CompObjectKind::Interface
-        {
-            results.push((
-                comp.object.name.span,
-                comp.object.name.val.clone(),
-            ));
+fn emit_anonymous_types(device: &DeviceAnalysis, files: &mut HashMap<PathBuf, FileData>,
+                        span_map: &mut SpanSymbolMap, roots: &HashMap<&Path, PathBuf>, default: &Path) {
+    for (span, members) in &device.symbol_info.anonymous_type_members {
+        if span_map.contains_key(span) { continue; }
+        let path = span.path();
+        let Some(file) = files.get_mut(&path) else { continue };
+        let mut namespace = NamespaceBuilder::new(&path, closest_root(&path, roots).unwrap_or(default));
+        let range = &span.range;
+        let name = format!("<anonymous {}:{}-{}:{}>", range.row_start.0, range.col_start.0,
+                           range.row_end.0, range.col_end.0);
+        namespace.push(&name, DescriptorSuffix::Type);
+        let symbol = namespace.current().to_owned();
+        span_map.insert(*span, symbol.clone());
+        let mut occ = Occurrence::new();
+        occ.range = span_to_scip_range(span);
+        occ.symbol_roles = SymbolRole::Definition.value();
+        occ.symbol = symbol.clone();
+        file.add_occurrence(occ);
+        let mut info = SymbolInformation::new();
+        info.symbol = symbol;
+        info.kind = ScipSymbolKind::Type.into();
+        info.display_name = name;
+        file.add_symbol_info(info);
+        for member in members {
+            emit_term_symbol(&DMLObjectCommon { name: member.clone(), span: member.span },
+                             ScipSymbolKind::Field, "field", &mut namespace, file, span_map);
         }
-        collect_impl_iface_from_spec(&obj_decl.spec, results);
-    }
-    for template_decl in &spec.templates {
-        collect_impl_iface_from_spec(&template_decl.spec, results);
-    }
-    // Recurse into in-each blocks: a connect inside an in-each
-    // may contain interface declarations.
-    for ineach_decl in &spec.ineachs {
-        collect_impl_iface_from_spec(&ineach_decl.spec, results);
     }
 }
 
@@ -1064,7 +1067,6 @@ pub fn build_scip_indices(
 
     // --- Pass 1: walk all files, emit symbols, build span→symbol map ---
     let mut span_map = SpanSymbolMap::new();
-    let mut extern_typedef_map = ExternTypedefMap::new();
     let mut file_results: HashMap<PathBuf, FileData> = HashMap::new();
 
     for analysis in analyses.values() {
@@ -1072,46 +1074,14 @@ pub fn build_scip_indices(
         let root = closest_root(&file_path, &canon_map)
             .unwrap_or(default_canon);
         let (path, data) = process_file(
-            analysis, root, &canon_map, import_data, &mut span_map,
-            &mut extern_typedef_map);
+            analysis, root, &canon_map, import_data, &mut span_map);
         file_results.insert(path, data);
     }
 
-    // --- Pass 1b: emit references from implement/interface to extern typedefs ---
-    if !extern_typedef_map.is_empty() {
-        for analysis in analyses.values() {
-            let file_path: PathBuf = analysis.path.clone().into();
-            let mut refs = Vec::new();
-            collect_impl_iface_from_spec(&analysis.toplevel.spec, &mut refs);
-            if let Some(file_data) = file_results.get_mut(&file_path) {
-                for (name_span, obj_name) in refs {
-                    let typedef_name = format!("{}_interface_t", obj_name);
-                    if let Some(typedef_sym) = extern_typedef_map.get(&typedef_name) {
-                        // Reference occurrence at the object name span
-                        let mut ref_occ = Occurrence::new();
-                        ref_occ.range = span_to_scip_range(&name_span);
-                        ref_occ.symbol = typedef_sym.clone();
-                        file_data.add_occurrence(ref_occ);
-
-                        // is_type_definition relationship on the object's
-                        // SymbolInformation → the extern typedef
-                        if let Some(obj_sym) = span_map.get(&name_span) {
-                            if let Some(sym_info) =
-                                file_data.symbols.get_mut(obj_sym)
-                            {
-                                let mut rel = Relationship::new();
-                                rel.symbol = typedef_sym.clone();
-                                rel.is_type_definition = true;
-                                sym_info.relationships.push(rel);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     // --- Pass 2: extract relationships from DeviceAnalysis using span_map ---
+    for device in devices {
+        emit_anonymous_types(device, &mut file_results, &mut span_map, &canon_map, default_canon);
+    }
     let sym_rels = extract_relationships(devices, &span_map);
 
     // --- Pass 2b: emit reference occurrences from AST references ---
@@ -1119,9 +1089,54 @@ pub fn build_scip_indices(
     for device in devices {
         for sym_ref in device.symbol_info.all_symbols() {
             let sym = sym_ref.symbol.lock().unwrap();
+            if let SymbolSource::MethodLocal(_, name) = &sym.source {
+                if let std::collections::hash_map::Entry::Vacant(slot) = span_map.entry(sym.loc) {
+                    let Some(file) = file_results.get_mut(&sym.loc.path()) else { continue };
+                    let range = sym.loc.range;
+                    let symbol = slot.insert(format!("local var_{}_{}_v", range.row_start.0, range.col_start.0));
+                    let mut occ = Occurrence::new();
+                    occ.symbol = symbol.clone();
+                    occ.range = span_to_scip_range(&sym.loc);
+                    occ.symbol_roles = SymbolRole::Definition.value();
+                    file.add_occurrence(occ);
+                    let mut info = SymbolInformation::new();
+                    info.symbol = symbol.clone();
+                    info.kind = ScipSymbolKind::Variable.into();
+                    info.display_name = name.val.clone();
+                    file.add_symbol_info(info);
+                }
+            }
             let Some(scip_sym) = span_map.get(&sym.loc) else {
                 continue;
             };
+            let typed = match sym.typed {
+                Some(TypeUse::Declared(id)) => device.types.declaration(id).map(|decl| decl.name.span),
+                Some(TypeUse::Anonymous(span)) => Some(span),
+                None => None,
+            };
+            for target in sym.type_definitions.iter().copied().chain(typed)
+                .filter_map(|span| span_map.get(&span)).filter(|target| *target != scip_sym) {
+                let Some(info) = file_results.get_mut(&sym.loc.path())
+                    .and_then(|file| file.symbols.get_mut(scip_sym)) else { continue };
+                if !info.relationships.iter().any(|rel| rel.symbol == *target && rel.is_type_definition) {
+                    let mut rel = Relationship::new();
+                    rel.symbol = target.clone();
+                    rel.is_type_definition = true;
+                    info.relationships.push(rel);
+                }
+            }
+            if matches!(sym.kind, DMLSymbolKind::Typedef | DMLSymbolKind::Field |
+                        DMLSymbolKind::MethodArg | DMLSymbolKind::Local) {
+                for span in &sym.references {
+                    if let Some(file) = file_results.get_mut(&span.path()) {
+                        let mut occ = Occurrence::new();
+                        occ.range = span_to_scip_range(span);
+                        occ.symbol = scip_sym.clone();
+                        file.add_occurrence(occ);
+                    }
+                }
+                continue;
+            }
             let scip_sym = scip_sym.clone();
             for ref_span in sym.references.iter()
                 .chain(sym.implementations.iter())
@@ -1167,6 +1182,7 @@ pub fn build_scip_indices(
             if let Some(rels) = sym_rels.get(&sym_info.symbol) {
                 sym_info.relationships.extend(rels.iter().cloned());
             }
+            sym_info.relationships.sort_by(|left, right| left.symbol.cmp(&right.symbol));
         }
     }
 
@@ -1230,6 +1246,7 @@ pub fn build_scip_indices(
             }
             for sym in &doc.symbols {
                 defined_locally.insert(sym.symbol.clone());
+                referenced.extend(sym.relationships.iter().map(|rel| rel.symbol.clone()));
             }
         }
 
@@ -1318,10 +1335,9 @@ pub fn build_span_symbol_map(
     let canon_map: HashMap<&Path, PathBuf> =
         HashMap::from([(project_root, canon_root)]);
     let mut span_map = SpanSymbolMap::new();
-    let mut extern_typedefs = ExternTypedefMap::new();
     for analysis in analyses.values() {
         process_file(analysis, &canon_map[project_root],
-                     &canon_map, None, &mut span_map, &mut extern_typedefs);
+                     &canon_map, None, &mut span_map);
     }
     span_map
 }

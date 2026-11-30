@@ -92,6 +92,55 @@ fn occurrences() {
 }
 
 #[test]
+fn type_navigation() {
+    let channels = document("channels.dml");
+    let controller = document("controller.dml");
+    let source = include_str!("fixtures/scip/controller.dml");
+    let types = include_str!("fixtures/scip/channels.dml");
+    for (doc, text, line, token, last, target, definition) in [
+        (channels, types, "typedef struct { counter_t", "counter_t", false, "counter_t#", false),
+        (channels, types, "typedef struct { counter_t", "value", false, "sample_t#value.", true),
+        (controller, source, "session sample_t", "sample_t", false, "sample_t#", false),
+        (controller, source, "    sample.value", "value", false, "sample_t#value.", false),
+        (controller, source, "    sample.value", "value", true, "telemetry_interface_t#value.", false),
+    ] {
+        let (row, line) = text.lines().enumerate().find(|(_, text)| text.starts_with(line)).unwrap();
+        let col = if last { line.rfind(token) } else { line.find(token) }.unwrap();
+        let range = [row as i32, col as i32, row as i32, (col + token.len()) as i32];
+        let matches: Vec<_> = doc.occurrences.iter().filter(|occ| occ.range == range)
+            .map(|occ| (&occ.symbol, occ.symbol_roles & SymbolRole::Definition.value() != 0)).collect();
+        assert_eq!(matches, [(&qualified(channels, target), definition)], "{line} at {col}");
+    }
+    assert_eq!(symbol(channels, "sample_t#value.").kind.enum_value(), Ok(Kind::Field));
+    let (row, line) = source.lines().enumerate().find(|(_, line)| line.starts_with("session struct")).unwrap();
+    let anonymous = symbol(controller, "snapshot.").relationships.iter()
+        .find(|edge| edge.is_type_definition).expect("anonymous type of snapshot");
+    let start = line.find("struct").unwrap() as i32;
+    let end = line.rfind(';').unwrap() as i32;
+    assert!(controller.occurrences.iter().any(|occ| occ.symbol == anonymous.symbol &&
+        occ.symbol_roles == SymbolRole::Definition.value() && occ.range == [row as i32, start, row as i32, end]));
+    let field = format!("{}value.", anonymous.symbol);
+    assert!(controller.occurrences.iter().any(|occ| occ.symbol == field && occ.symbol_roles == 0 &&
+        occ.range == [row as i32 + 3, 13, row as i32 + 3, 18]));
+    for (name, site) in [("input", "copy = input"), ("copy", "= copy.value")] {
+        let local = controller.symbols.iter().find(|info| info.display_name == name).unwrap();
+        assert!(local.symbol.starts_with("local "));
+        assert!(local.relationships.iter().any(|edge| edge.is_type_definition &&
+            edge.symbol == qualified(channels, "sample_t#")));
+        let (row, line) = source.lines().enumerate().find(|(_, line)| line.contains(site)).unwrap();
+        let col = line.rfind(name).unwrap();
+        assert!(controller.occurrences.iter().any(|occ| occ.symbol == local.symbol && occ.symbol_roles == 0 &&
+            occ.range == [row as i32, col as i32, row as i32, (col + name.len()) as i32]), "{}", name);
+    }
+    for (owner, name, target) in [(controller, "sample.", "sample_t#"),
+                                  (channels, "sample_t#value.", "counter_t#")] {
+        let edges: Vec<_> = symbol(owner, name).relationships.iter().filter(|rel| rel.is_type_definition)
+            .map(|rel| rel.symbol.as_str()).collect();
+        assert_eq!(edges, [qualified(channels, target)], "{name}");
+    }
+}
+
+#[test]
 fn relationships() {
     let controller = document("controller.dml");
     let channels = document("channels.dml");
