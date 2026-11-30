@@ -1,6 +1,6 @@
 [package]
 name = "dls"
-version = "0.9.19"
+version = "0.9.23"
 edition = "2018"
 authors = []
 description = "Simics DML language server"
@@ -25,16 +25,34 @@ name = "dfa"
 test = false
 path = "src/dfa/main.rs"
 
+[[bin]]
+name = "dml-fuzz-runner"
+test = false
+bench = false
+doc = false
+path = "src/bin/dml-fuzz-runner.rs"
+required-features = ["fuzzing"]
+
+[[test]]
+name = "fuzzing"
+path = "tests/fuzzing.rs"
+required-features = ["fuzzing"]
+
+[[test]]
+name = "parser_recovery_tests"
+path = "tests/parser_recovery_tests.rs"
+required-features = ["fuzzing"]
+
 [dependencies]
 anyhow = "1.0"
-clap = { version = "4.2", features = ["cargo", "derive"] }
+clap = { version = "4.6", features = ["cargo", "derive"] }
 crossbeam = "0.8"
 crossbeam-deque = "0.8.1"
 crossbeam-utils = "0.8.7"
 env_logger = "0.11"
-hashlink = "0.11"
-itertools = "0.14"
-jsonrpc = "0.20"
+hashlink = "0.12"
+itertools = "0.15"
+jsonrpc = "0.21"
 lsp-types = { version = "0.97" }
 lazy_static = "1.4"
 log = {version = "0.4", features = ["serde"]}
@@ -45,13 +63,21 @@ serde = "1.0"
 serde_ignored = "0.1"
 serde_json = "1.0"
 slotmap = "1.0"
-store-interval-tree = "0.4"
 strum = { version = "0.28", features = ["derive"] }
 subprocess = "1.0"
 thiserror = "2.0"
+time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
 urlencoding = "2.1"
-utf8-read = "0.4"
 scip = "0.7"
 protobuf = "3"
 walkdir = "2"
 heck = "0.5"
+
+[features]
+# Internal-only: enables building the `dml-fuzz-runner` helper binary
+# used by the fuzzing tests. Not intended for end users.
+fuzzing = []
+
+[dev-dependencies]
+rand = "0.10"
+walkdir = "2"

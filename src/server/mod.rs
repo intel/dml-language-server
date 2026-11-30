@@ -41,6 +41,7 @@ use lsp_types::{
     TextDocumentSyncOptions,
     TextDocumentSyncKind,
     TextDocumentSyncSaveOptions,
+    TypeDefinitionProviderCapability,
     WorkspaceServerCapabilities,
     WorkspaceFoldersServerCapabilities,
 };
@@ -67,7 +68,7 @@ const NOT_INITIALIZED_CODE: i32 = -32002;
 
 /// Runs the DML Language Server.
 pub fn run_server(vfs: Arc<Vfs>) -> i32 {
-    debug!("Language Server starting up. Version: {}", version());
+    info!("Language Server starting up. Version: {}", version());
     let config = Arc::new(Mutex::new(Config::default()));
     debug!("made config");
     let msgreader = Box::new(StdioMsgReader);
@@ -244,7 +245,7 @@ impl BlockingRequestAction for InitializeRequest {
         let result = InitializeResult {
             server_info: Some(ServerInfo {
                 name: "DML Language Server".to_string(),
-                version: Some(crate::version()),
+                version: Some(crate::version().to_string()),
             }),
             capabilities: server_caps(ctx),
         };
@@ -597,6 +598,7 @@ impl<O: Output> LsService<O> {
                 requests::DocumentSymbolRequest,
                 requests::HoverRequest,
                 requests::GotoDefinition,
+                requests::GotoTypeDefinition,
                 requests::GotoDeclaration,
                 requests::References,
                 requests::Completion,
@@ -711,7 +713,8 @@ fn server_caps<O: Output>(_ctx: &ActionContext<O>) -> ServerCapabilities {
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         completion_provider: None,
         definition_provider: Some(OneOf::Left(true)),
-        type_definition_provider: None,
+        type_definition_provider: Some(
+            TypeDefinitionProviderCapability::Simple(true)),
         implementation_provider: Some(
             ImplementationProviderCapability::Simple(true)),
         references_provider: None,

@@ -1,7 +1,7 @@
 //  © 2024 Intel Corporation
 //  SPDX-License-Identifier: Apache-2.0 and MIT
 // Types, traits, and structs for the structure of a DML file
-use crate::logging::{error, trace};
+use crate::logging::trace;
 
 use crate::analysis::parsing::expression::{Expression,
                                            ensure_string_concatenation};
@@ -131,13 +131,9 @@ impl TreeElement for MethodContent {
     #[allow(clippy::unnecessary_unwrap)]
     fn post_parse_sanity(&self, _file: &TextFile) -> Vec<LocalDMLError> {
         let mut errors = vec![];
-        let inline = self.modifier.as_ref().and_then(
-            |t| t.get_token()).and_then(
-            |t| if t.kind == TokenKind::Inline {
-                Some(t)
-            } else {
-                None
-            });
+        let inline = self.modifier.as_ref()
+            .and_then(|t|t.get_token())
+            .filter(|t|t.kind == TokenKind::Inline);
         if self.startup.is_some() {
             if !self.arguments.is_empty() {
                 errors.push(LocalDMLError {
@@ -193,7 +189,7 @@ impl TreeElement for MethodContent {
             }
             if self.memoized.is_some() {
                 errors.push(LocalDMLError {
-                            range: self.startup.range(),
+                            range: self.memoized.range(),
                             description: "a method declared as memoized \
                                           must also be declared \
                                           independent".to_string(),
@@ -203,7 +199,7 @@ impl TreeElement for MethodContent {
 
         if self.memoized.is_some() && self.startup.is_none() {
             errors.push(LocalDMLError {
-                range: self.startup.range(),
+                range: self.memoized.range(),
                 description: "a method declared as memoized \
                               must also be declared \
                               startup".to_string(),
@@ -332,10 +328,10 @@ fn parse_method(modifier: Option<LeafToken>,
     let default = pre_statements_context.next_if_kind(
         stream, TokenKind::Default);
     let statements = Statement::parse(&outer, stream, file_info);
-    DMLObjectContent::Method(MethodContent {
+    DMLObjectContent::Method(Box::new(MethodContent {
         modifier, independent, startup, memoized, method, name, lparen,
         arguments, rparen, returns, throws, colon, default, statements
-    }).into()
+    })).into()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -485,7 +481,30 @@ pub fn parse_vardecl(context: &ParseContext, stream: &mut FileParser<'_>, file_i
     }
 }
 
-// session, saved, and extern
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternContent {
+    pub kind: LeafToken,
+    pub cdecl: CDecl,
+    pub semi: LeafToken,
+}
+
+impl TreeElement for ExternContent {
+    fn range(&self) -> ZeroRange {
+        Range::combine(
+            self.kind.range(),
+            self.semi.range())
+    }
+    fn subs(&self) -> TreeElements<'_> {
+        create_subs!(&self.kind,
+                     &self.cdecl,
+                     &self.semi)
+    }
+    fn post_parse_sanity(&self, _file: &TextFile) -> Vec<LocalDMLError> {
+        self.cdecl.ensure_named()
+    }
+}
+
+// session, saved
 #[derive(Debug, Clone, PartialEq)]
 pub struct VariableContent {
     pub kind: LeafToken,
@@ -544,19 +563,11 @@ impl Parse<DMLObjectContent> for VariableContent {
 fn parse_extern(
     externtok: LeafToken, context: &ParseContext, stream: &mut FileParser<'_>, file_info: &FileInfo)
     -> DMLObject {
-    let (mut outer, mut inner) = object_contexts(context);
-    let cdecl = VarDecl::One(CDecl::parse(&inner, stream, file_info));
-    let initializer = match inner.peek_kind(stream) {
-        Some(TokenKind::Assign) => {
-            let assign = inner.next_leaf(stream);
-            let initializer = Initializer::parse(&inner, stream, file_info);
-            Some((assign, initializer))
-        },
-        _ => None,
-    };
+    let (mut outer, inner) = object_contexts(context);
+    let cdecl = CDecl::parse(&inner, stream, file_info);
     let semi = outer.expect_next_kind(stream, TokenKind::SemiColon);
-    DMLObjectContent::Extern(VariableContent {
-        kind: externtok, cdecl, initializer, semi
+    DMLObjectContent::Extern(ExternContent {
+        kind: externtok, cdecl, semi
     }).into()
 }
 
@@ -759,6 +770,7 @@ fn check_dmlobject_kind(obj: &DMLObjectContent, _file: &TextFile) ->
                 }
             },
             DMLObjectContent::Method(methodcontent) => {
+                #[allow(clippy::collapsible_match)]
                 if methodcontent.modifier.as_ref().and_then(|m|m.get_token())
                     .is_some_and(|s|s.kind == TokenKind::Shared) {
                         return vec![LocalDMLError {
@@ -835,9 +847,9 @@ impl Parse<ObjectStatementsContent> for ObjectStatements {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompositeObjectContent {
+    pub explicit_merge_tok: Option<LeafToken>,
     pub kind: LeafToken,
     pub name: LeafToken,
-    pub explicit_merge_tok: Option<LeafToken>,
     pub dimensions: Vec<(LeafToken,
                          LeafToken, LeafToken, ArraySize,
                          LeafToken)>,
@@ -847,18 +859,59 @@ pub struct CompositeObjectContent {
 }
 
 impl CompositeObjectContent {
-    pub fn set_explicit_merge(&mut self, merge_tok: LeafToken) {
-        self.explicit_merge_tok = Some(merge_tok);
+    fn parse_with_explicit_merge(explicit_merge_tok: Option<LeafToken>,
+                                 context: &ParseContext,
+                                 stream: &mut FileParser<'_>,
+                                 file_info: &FileInfo)
+                                 -> DMLObject {
+        fn understands_lbrace_or_semi(token: TokenKind) -> bool {
+            token == TokenKind::LBrace || token == TokenKind::SemiColon
+        }
+        let outer = context.enter_context(doesnt_understand_tokens);
+        let mut pre_statements_context = outer.enter_context(
+            understands_lbrace_or_semi);
+        // Guaranteed by parser
+        let object_kind = pre_statements_context.peek_kind(stream).unwrap();
+        let kind = pre_statements_context.next_leaf(stream);
+        let (name, dimensions) = parse_composite_object_name(
+            &pre_statements_context, stream, file_info);
+        let (instantiation, documentation) =
+            parse_composite_object_remain(&pre_statements_context, stream, file_info);
+        let statements = ObjectStatements::parse(&outer, stream, file_info);
+        let content = CompositeObjectContent {
+            explicit_merge_tok, kind, name, dimensions,
+            instantiation, documentation, statements,
+        };
+        match object_kind {
+            TokenKind::Attribute => DMLObjectContent::Attribute(content),
+            TokenKind::Bank => DMLObjectContent::Bank(content),
+            TokenKind::Connect => DMLObjectContent::Connect(content),
+            TokenKind::Event => DMLObjectContent::Event(content),
+            TokenKind::Group => DMLObjectContent::Group(content),
+            TokenKind::Implement => DMLObjectContent::Implement(content),
+            TokenKind::Interface => DMLObjectContent::Interface(content),
+            TokenKind::Port => DMLObjectContent::Port(content),
+            TokenKind::Subdevice => DMLObjectContent::Subdevice(content),
+            _ => panic!("Internal Parser Error: \
+                         Unexpected composite object kind {:?}", object_kind)
+        }.into()
     }
 }
 
 impl TreeElement for CompositeObjectContent {
     fn range(&self) -> ZeroRange {
-        Range::combine(self.kind.range(),
-                       self.statements.range())
+        if let Some(merge_tok) = &self.explicit_merge_tok {
+            Range::combine(merge_tok.range(),
+                                  Range::combine(self.kind.range(),
+                                                 self.statements.range()))
+        } else {
+            Range::combine(self.kind.range(),
+                           self.statements.range())
+        }
     }
     fn subs(&self) -> TreeElements<'_> {
-        create_subs!(&self.kind,
+        create_subs!(&self.explicit_merge_tok,
+                     &self.kind,
                      &self.name,
                      &self.dimensions,
                      &self.instantiation,
@@ -925,8 +978,8 @@ fn parse_composite_object_name(context: &ParseContext,
             understands_ellipsis);
         let mut lessthan_context = ellipsis_context.enter_context(
             understands_lessthan);
-        let indexvar = lessthan_context.expect_next_kind(
-            stream, TokenKind::Identifier);
+        let indexvar = lessthan_context.expect_next_filter(
+            stream, ident_filter, "identifier");
         let lessthan = ellipsis_context.expect_next_kind(
             stream, TokenKind::LessThan);
         let size = match bracket_context.peek_kind(stream) {
@@ -965,38 +1018,7 @@ fn parse_composite_object_remain(context: &ParseContext,
 impl Parse<DMLObjectContent> for CompositeObjectContent {
     fn parse(context: &ParseContext, stream: &mut FileParser<'_>, file_info: &FileInfo)
              -> DMLObject {
-        fn understands_lbrace_or_semi(token: TokenKind) -> bool {
-            token == TokenKind::LBrace || token == TokenKind::SemiColon
-        }
-        let outer = context.enter_context(doesnt_understand_tokens);
-        let mut pre_statements_context = outer.enter_context(
-            understands_lbrace_or_semi);
-        // Guaranteed by parser
-        let object_kind = pre_statements_context.peek_kind(stream).unwrap();
-        let kind = pre_statements_context.next_leaf(stream);
-        let (name, dimensions) = parse_composite_object_name(
-            &pre_statements_context, stream, file_info);
-        let (instantiation, documentation) =
-            parse_composite_object_remain(&pre_statements_context, stream, file_info);
-        let statements = ObjectStatements::parse(&outer, stream, file_info);
-        let content = CompositeObjectContent {
-            kind, name, dimensions,
-            instantiation, documentation, statements,
-            explicit_merge_tok: None,
-        };
-        match object_kind {
-            TokenKind::Attribute => DMLObjectContent::Attribute(content),
-            TokenKind::Bank => DMLObjectContent::Bank(content),
-            TokenKind::Connect => DMLObjectContent::Connect(content),
-            TokenKind::Event => DMLObjectContent::Event(content),
-            TokenKind::Group => DMLObjectContent::Group(content),
-            TokenKind::Implement => DMLObjectContent::Implement(content),
-            TokenKind::Interface => DMLObjectContent::Interface(content),
-            TokenKind::Port => DMLObjectContent::Port(content),
-            TokenKind::Subdevice => DMLObjectContent::Subdevice(content),
-            _ => panic!("Internal Parser Error: \
-                         Unexpected composite object kind {:?}", object_kind)
-        }.into()
+        Self::parse_with_explicit_merge(None, context, stream, file_info)
     }
 }
 
@@ -1078,6 +1100,16 @@ impl TreeElement for RegisterContent {
 impl Parse<DMLObjectContent> for RegisterContent {
     fn parse(context: &ParseContext, stream: &mut FileParser<'_>, file_info: &FileInfo)
              -> DMLObject {
+        Self::parse_with_explicit_merge(context, stream, None, file_info)
+    }
+}
+
+impl RegisterContent {
+    fn parse_with_explicit_merge(context: &ParseContext,
+                                 stream: &mut FileParser<'_>,
+                                 explicit_merge_tok: Option<LeafToken>,
+                                 file_info: &FileInfo)
+                                 -> DMLObject {
         fn understands_lbrace_or_semi(token: TokenKind) -> bool {
             token == TokenKind::LBrace || token == TokenKind::SemiColon
         }
@@ -1109,9 +1141,8 @@ impl Parse<DMLObjectContent> for RegisterContent {
             parse_composite_object_remain(&pre_statements_context, stream, file_info);
         let statements = ObjectStatements::parse(&outer, stream, file_info);
         let obj = CompositeObjectContent {
-            kind, name, dimensions,
+            explicit_merge_tok, kind, name, dimensions,
             instantiation, documentation, statements,
-            explicit_merge_tok: None,
         };
         DMLObjectContent::Register(RegisterContent {
             obj, size, offset
@@ -1148,6 +1179,16 @@ impl TreeElement for FieldContent {
 impl Parse<DMLObjectContent> for FieldContent {
     fn parse(context: &ParseContext, stream: &mut FileParser<'_>, file_info: &FileInfo)
              -> DMLObject {
+        Self::parse_with_explicit_merge(None, context, stream, file_info)
+    }
+}
+
+impl FieldContent {
+    fn parse_with_explicit_merge(explicit_merge_tok: Option<LeafToken>,
+                                 context: &ParseContext,
+                                 stream: &mut FileParser<'_>,
+                                 file_info: &FileInfo)
+                                 -> DMLObject {
         fn understands_lbrace_or_semi(token: TokenKind) -> bool {
             token == TokenKind::LBrace || token == TokenKind::SemiColon
         }
@@ -1188,9 +1229,8 @@ impl Parse<DMLObjectContent> for FieldContent {
             parse_composite_object_remain(&pre_statements_context, stream, file_info);
         let statements = ObjectStatements::parse(&outer, stream, file_info);
         let obj = CompositeObjectContent {
-            kind, name, dimensions,
+            explicit_merge_tok, kind, name, dimensions,
             instantiation, documentation, statements,
-            explicit_merge_tok: None,
         };
         DMLObjectContent::Field(FieldContent {
             obj, bitrange
@@ -1321,8 +1361,8 @@ fn bitorder_parse(context: &ParseContext,
                   -> BitorderContent {
     let (mut outer, mut inner) = object_contexts(context);
     let bitorder = inner.expect_next_kind(stream, TokenKind::Bitorder);
-    let bitorderdesc = inner.expect_next_kind(
-        stream, TokenKind::Identifier);
+    let bitorderdesc = inner.expect_next_filter(
+        stream, ident_filter, "identifier");
     let semi = outer.expect_next_kind(stream, TokenKind::SemiColon);
     BitorderContent {
         bitorder, bitorderdesc, semi
@@ -1556,8 +1596,8 @@ fn parse_hook(shared: Option<LeafToken>,
     let hook = outer.next_leaf(stream);
     let lparen = outer.expect_next_kind(stream, TokenKind::LParen);
     let arg_types = CDeclList::parse(context, stream, file_info);
-        let rparen = outer.expect_next_kind(stream, TokenKind::RParen);
-    let ident = outer.expect_next_kind(stream, TokenKind::Identifier);
+    let rparen = outer.expect_next_kind(stream, TokenKind::RParen);
+    let ident = outer.expect_next_filter(stream, ident_filter, "identifier");
     let semi = outer.expect_next_kind(stream, TokenKind::SemiColon);
     DMLObjectContent::Hook(HookContent {
         shared,
@@ -1592,7 +1632,7 @@ impl Parse<DMLObjectContent> for LoggroupContent {
              -> DMLObject {
         let (mut outer, mut inner) = object_contexts(context);
         let loggroup = inner.expect_next_kind(stream, TokenKind::Loggroup);
-        let ident = inner.expect_next_kind(stream, TokenKind::Identifier);
+        let ident = inner.expect_next_filter(stream, ident_filter, "identifier");
         let semi = outer.expect_next_kind(stream, TokenKind::SemiColon);
         DMLObjectContent::Loggroup(LoggroupContent {
             loggroup, ident, semi
@@ -1794,7 +1834,8 @@ fn device_parse(context: &ParseContext,
                 _file_info: &FileInfo) -> DeviceContent {
     let (mut outer, mut inner) = object_contexts(context);
     let device = inner.expect_next_kind(stream, TokenKind::Device);
-    let name = inner.expect_next_kind(stream, TokenKind::Identifier);
+    let name = inner.expect_next_filter(
+        stream, objident_filter, "device name");
     let semi = outer.expect_next_kind(stream, TokenKind::SemiColon);
     DeviceContent {
         device, name, semi
@@ -1857,7 +1898,7 @@ pub enum DMLObjectContent {
     DMLVersion(DMLVersionContent),
     ErrorObject(ErrorObjectContent),
     Export(ExportContent),
-    Extern(VariableContent),
+    Extern(ExternContent),
     Event(CompositeObjectContent),
     Field(FieldContent),
     Footer(CBlockContent),
@@ -1871,7 +1912,7 @@ pub enum DMLObjectContent {
     Instantiation(InstantiationContent),
     Interface(CompositeObjectContent),
     Loggroup(LoggroupContent),
-    Method(MethodContent),
+    Method(Box<MethodContent>),
     Parameter(ParameterContent),
     Port(CompositeObjectContent),
     Provisional(ProvisionalContent),
@@ -1947,7 +1988,7 @@ impl TreeElement for DMLObjectContent {
             Self::Instantiation(content) => create_subs![content],
             Self::Interface(content) => create_subs![content],
             Self::Loggroup(content) => create_subs![content],
-            Self::Method(content) => create_subs![content],
+            Self::Method(content) => create_subs![content.as_ref()],
             Self::Parameter(content) => create_subs![content],
             Self::Port(content) => create_subs![content],
             Self::Provisional(content) => create_subs![content],
@@ -1992,32 +2033,10 @@ pub fn dmlobject_first_token_matcher(token: TokenKind) -> bool {
              TokenKind::Port | TokenKind::Register | TokenKind::Subdevice)
 }
 
-fn explicit_merge_parse(outer: &mut ParseContext,
-                        stream: &mut FileParser<'_>,
-                        file_info: &FileInfo,
-                        intok: LeafToken)
-                        -> DMLObject {
-    let mut obj = dispatch_object_kind(outer, stream, file_info);
-    match obj.as_some_mut() {
-        Some(DMLObjectContent::Attribute(con) | DMLObjectContent::Bank(con) |
-             DMLObjectContent::Connect(con) | DMLObjectContent::Event(con) |
-             DMLObjectContent::Group(con) |
-             DMLObjectContent::Implement(con) | DMLObjectContent::Port(con) |
-             DMLObjectContent::Subdevice(con)) => con.set_explicit_merge(intok),
-        Some(DMLObjectContent::Field(con)) => con.obj.set_explicit_merge(intok),
-        Some(DMLObjectContent::Register(con)) => con.obj.set_explicit_merge(intok),
-        None => (),
-        _ => {
-            // Should be unreachable, log internal error
-            internal_error!("Object after 'in' was not composite object kind, got '{:?}'", obj);
-        }
-    }
-    obj
-}
-
 fn dispatch_object_kind(context: &ParseContext,
                         stream: &mut FileParser<'_>,
-                        file_info: &FileInfo)
+                        file_info: &FileInfo,
+                        explicit_merge_tok: Option<LeafToken>)
                         -> DMLObject {
     let mut outer = context.enter_context(doesnt_understand_tokens);
     match outer.expect_peek_filter(
@@ -2025,16 +2044,16 @@ fn dispatch_object_kind(context: &ParseContext,
         LeafToken::Actual(token) =>
             match token.kind {
                 TokenKind::Attribute =>
-                    CompositeObjectContent::parse(&outer, stream,
-                                                  file_info),
+                    CompositeObjectContent::parse_with_explicit_merge(
+                        explicit_merge_tok, &outer, stream, file_info),
                 TokenKind::Bank =>
-                    CompositeObjectContent::parse(&outer, stream,
-                                                  file_info),
+                    CompositeObjectContent::parse_with_explicit_merge(
+                        explicit_merge_tok, &outer, stream, file_info),
                 TokenKind::Bitorder =>
                     BitorderContent::parse(&outer, stream, file_info),
                 TokenKind::Connect =>
-                    CompositeObjectContent::parse(&outer, stream,
-                                                  file_info),
+                    CompositeObjectContent::parse_with_explicit_merge(
+                        explicit_merge_tok, &outer, stream, file_info),
                 TokenKind::Constant =>
                     ConstantContent::parse(&outer, stream, file_info),
                 TokenKind::Device =>
@@ -2058,15 +2077,16 @@ fn dispatch_object_kind(context: &ParseContext,
                     TypedefContent::parse(None, &outer, stream,
                                           file_info),
                 TokenKind::Event =>
-                    CompositeObjectContent::parse(&outer, stream,
-                                                  file_info),
+                    CompositeObjectContent::parse_with_explicit_merge(
+                        explicit_merge_tok, &outer, stream, file_info),
                 TokenKind::Field =>
-                    FieldContent::parse(&outer, stream, file_info),
+                    FieldContent::parse_with_explicit_merge(
+                        explicit_merge_tok, &outer, stream, file_info),
                 TokenKind::Footer =>
                     CBlockContent::parse(&outer, stream, file_info),
                 TokenKind::Group =>
-                    CompositeObjectContent::parse(&outer, stream,
-                                                  file_info),
+                    CompositeObjectContent::parse_with_explicit_merge(
+                        explicit_merge_tok, &outer, stream, file_info),
                 TokenKind::HashIf =>
                     HashIfContent::parse(&outer, stream, file_info),
                 TokenKind::Header =>
@@ -2074,21 +2094,22 @@ fn dispatch_object_kind(context: &ParseContext,
                 TokenKind::Hook =>
                     parse_hook(None, &outer, stream, file_info),
                 TokenKind::Implement =>
-                    CompositeObjectContent::parse(&outer, stream,
-                                                  file_info),
+                    CompositeObjectContent::parse_with_explicit_merge(
+                        explicit_merge_tok, &outer, stream, file_info),
                 TokenKind::Import =>
                     ImportContent::parse(&outer, stream, file_info),
                 TokenKind::In => {
                     let intok = outer.next_leaf(stream);
                     if outer.peek_kind(stream).is_some_and(dmlobject_first_token_matcher) {
-                        explicit_merge_parse(&mut outer, stream, file_info, intok)
+                        dispatch_object_kind(
+                            &outer, stream, file_info, Some(intok))
                     } else {
                         parse_ineach_content(&outer, stream, file_info, intok)
                     }
                 },
                 TokenKind::Interface =>
-                    CompositeObjectContent::parse(&outer, stream,
-                                                  file_info),
+                    CompositeObjectContent::parse_with_explicit_merge(
+                        explicit_merge_tok, &outer, stream, file_info),
                 TokenKind::Is =>
                     InstantiationContent::parse(&outer, stream,
                                                 file_info),
@@ -2114,19 +2135,20 @@ fn dispatch_object_kind(context: &ParseContext,
                 TokenKind::Param =>
                     ParameterContent::parse(&outer, stream, file_info),
                 TokenKind::Port =>
-                    CompositeObjectContent::parse(&outer, stream,
-                                                  file_info),
+                    CompositeObjectContent::parse_with_explicit_merge(
+                        explicit_merge_tok, &outer, stream, file_info),
                 TokenKind::Provisional =>
                     ProvisionalContent::parse(&outer, stream, file_info),
                 TokenKind::Register =>
-                        RegisterContent::parse(&outer, stream, file_info),
+                    RegisterContent::parse_with_explicit_merge(
+                    &outer, stream, explicit_merge_tok, file_info),
                 TokenKind::Saved =>
                     VariableContent::parse(&outer, stream, file_info),
                 TokenKind::Session =>
                     VariableContent::parse(&outer, stream, file_info),
                 TokenKind::Subdevice =>
-                    CompositeObjectContent::parse(&outer, stream,
-                                                  file_info),
+                    CompositeObjectContent::parse_with_explicit_merge(
+                        explicit_merge_tok, &outer, stream, file_info),
                 TokenKind::Template =>
                     TemplateContent::parse(&outer, stream, file_info),
                 _ => unreachable!(),
@@ -2139,7 +2161,7 @@ impl Parse<DMLObjectContent> for DMLObject {
     fn parse(context: &ParseContext,
              stream: &mut FileParser<'_>,
              file_info: &FileInfo) -> DMLObject {
-        dispatch_object_kind(context, stream, file_info)
+        dispatch_object_kind(context, stream, file_info, None)
     }
 }
 
@@ -2178,7 +2200,8 @@ fn provisionals_parse(context: &ParseContext,
     let mut activations = vec![];
     while cont {
         cont = false;
-        let activate = inner.expect_next_kind(stream, TokenKind::Identifier);
+        let activate = inner.expect_next_filter(
+            stream, ident_filter, "identifier");
         let comma = if inner.peek_kind(stream) == Some(TokenKind::Comma) {
             cont = true;
             Some(inner.next_leaf(stream))
@@ -2280,7 +2303,7 @@ pub fn post_parse_toplevel(toplevel: &TopAst,
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::test::*;
+    use crate::test_helpers::*;
 
     // discovered a particular case while running towards test cases
     #[test]
@@ -2444,7 +2467,7 @@ mod test {
     #[test]
     fn test_provisional_explicit_merge() {
         let expected = make_ast(
-            zero_range(0, 0, 3, 13),
+            zero_range(0, 0, 0, 13),
             DMLObjectContent::Group(
                 CompositeObjectContent {
                     kind: make_leaf(
@@ -2476,5 +2499,50 @@ mod test {
             "in group g {}",
             &expected,
             &vec![]);
+    }
+
+    #[test]
+    fn test_device_keyword_name() {
+        let expected = make_ast(
+            zero_range(0, 0, 0, 16),
+            DMLObjectContent::Device(DeviceContent {
+                device: make_leaf(zero_range(0, 0, 0, 0),
+                                  zero_range(0, 0, 0, 6),
+                                  TokenKind::Device),
+                name: make_leaf(zero_range(0, 0, 6, 7),
+                                zero_range(0, 0, 7, 15),
+                                TokenKind::Constant),
+                semi: make_leaf(zero_range(0, 0, 15, 15),
+                                zero_range(0, 0, 15, 16),
+                                TokenKind::SemiColon),
+            }));
+        test_ast_tree::<DMLObjectContent, DMLObject>(
+            "device constant;",
+            &expected,
+            &vec![]);
+    }
+
+    #[test]
+    fn test_keyword_idents() {
+        use logos::Logos;
+        for source in ["hook() constant;",
+                       "shared hook(int) param;",
+                       "loggroup device;",
+                       "provisional constant, param;",
+                       "bitorder then;",
+                       "group g[param < 2][provisional < 3] {}",
+                       "method m() { after h -> (constant, param): x(); }",
+                       "method m() { after h -> constant: x(); }"] {
+            let lexer = TokenKind::lexer(source);
+            let mut stream = FileParser::new(lexer);
+            let context = ParseContext::new_context(doesnt_understand_tokens);
+            let obj = DMLObject::parse(&context, &mut stream,
+                                       &FileInfo::default());
+            assert!(stream.skipped_tokens.is_empty(),
+                    "{}: {:?}", source, stream.skipped_tokens);
+            assert!(obj.report_missing().is_empty(),
+                    "{}: {:?}", source, obj.report_missing());
+            assert!(stream.peek().is_none(), "{}", source);
+        }
     }
 }

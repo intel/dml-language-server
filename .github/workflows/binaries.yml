@@ -28,7 +28,8 @@ on:
         type: string
 env:
     CARGO_TERM_COLOR: always
-    rust_version: 1.93.0
+    rust_version: 1.100.0
+    CARGO_BUILD_WARNINGS: deny
 jobs:
   build:
     runs-on: ${{ inputs.os }}
@@ -42,14 +43,30 @@ jobs:
           rustc --version
       - name: Prepare log dir
         run: mkdir -p ${{ inputs.log-dir }}
-      - name: Build
+      - name: Check Lockfile
         shell: bash
-        run: cargo build --release --verbose 2>&1 | tee -a ${{ inputs.log-dir }}/build.log
-      - name: Test
+        if: ${{ success() || failure() }}
+        run: |
+         cargo check --all-features --all-targets --locked 2>&1 | tee -a ${{ inputs.log-dir }}/lockfile-log
+      - name: Build
         shell: bash
         run: |
           set -o pipefail
-          cargo test --verbose  2>&1 | tee -a ${{ inputs.log-dir }}/test.log
+          VERSION_SUFFIX=PUBLIC-$(git rev-parse --short HEAD) cargo build --release --verbose 2>&1 | tee -a ${{ inputs.log-dir }}/build.log
+      - name: Test
+        id: test
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --features fuzzing --verbose  2>&1 | tee -a ${{ inputs.log-dir }}/test.log
+      - name: Fuzz Test Failures
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-reproducers-${{ inputs.output_binary_name }}
+          path: target/test_output/*.fail
+          if-no-files-found: ignore
+          overwrite: true
       - name: Prepare Parity Test
         if: ${{ inputs.parity_test_path != '' }}
         uses: actions/checkout@v4
@@ -69,7 +86,12 @@ jobs:
           set -o pipefail
           rustup component add clippy
           cargo clippy --version
-          cargo clippy --all-targets -- --deny warnings 2>&1 | tee -a ${{ inputs.log-dir }}/clippy.log
+          cargo clippy --all-targets --all-features -- --deny warnings 2>&1 | tee -a ${{ inputs.log-dir }}/clippy.log
+      - name: Check Version
+        shell: bash
+        if: ${{ success() }}
+        run: ./target/release/${{ inputs.binary_name }} -V
+
       - name: Upload logs
         if: ${{ success() || failure() }}
         uses: actions/upload-artifact@v4

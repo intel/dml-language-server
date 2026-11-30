@@ -13,8 +13,9 @@ use crate::analysis::parsing::misc::{objident_filter, SingleInitializer};
 use crate::analysis::reference::{CodeReference, Reference, ReferenceKind,
                                  MaybeIsNodeRef, NodeRef};
 use crate::analysis::FileSpec;
-use crate::analysis::structure::expressions::DMLString;
+use crate::analysis::structure::expressions::{DMLString, MemberOp};
 use crate::analysis::{DeclarationSpan, LocalDMLError};
+use crate::vfs::TextFile;
 
 
 use crate::lint::{DMLStyleError,
@@ -125,6 +126,10 @@ impl TreeElement for MemberLiteralContent {
         if let Some(refr) = self.maybe_noderef(file) {
             accumulator.push(CodeReference::from_noderef(
                 refr, ReferenceKind::Variable).into());
+        } else if self.left.maybe_noderef(file).is_none() {
+            if let Some(member) = DMLString::from_token(&self.right, file) {
+                accumulator.push(Reference::UntrackedMember(member));
+            }
         }
     }
 }
@@ -132,12 +137,19 @@ impl TreeElement for MemberLiteralContent {
 impl MaybeIsNodeRef for MemberLiteralContent {
     fn maybe_noderef<'a>(&self, file: FileSpec<'a>) -> Option<NodeRef> {
         let left_noderef = self.left.maybe_noderef(file)?;
+        let op = if self.operation.get_token()
+            .is_some_and(|token|token.kind == TokenKind::Arrow) {
+                MemberOp::Arrow
+            } else {
+                MemberOp::Dot
+            };
         let right_node = DMLString::from_token(&self.right, file)?;
         let span = ZeroSpan::combine(
             *left_noderef.span(),
             *right_node.span());
         Some(NodeRef::Sub(
             Box::new(left_noderef),
+            op,
             right_node,
             span))
     }
@@ -457,6 +469,7 @@ impl TreeElement for IndexContent {
 impl MaybeIsNodeRef for IndexContent {
     fn maybe_noderef<'a>(&self, file: FileSpec<'a>) -> Option<NodeRef> {
         self.array.maybe_noderef(file)
+            .map(|array|NodeRef::Index(Box::new(array)))
     }
 }
 
@@ -732,6 +745,36 @@ pub enum ExpressionContent {
 }
 
 impl TreeElement for ExpressionContent {
+    fn post_parse_sanity(&self, file: &TextFile) -> Vec<LocalDMLError> {
+        let Self::Literal(leaf) = self else {
+            return vec![];
+        };
+        let Some(token) = leaf.get_token() else {
+            return vec![];
+        };
+        if token.kind != TokenKind::CharConstant {
+            return vec![];
+        }
+        let text = token.read_token(file);
+        let bytes = text.as_bytes();
+        let description = if bytes.get(1) == Some(&b'\\') {
+            match bytes {
+                [b'\'', b'\\', b'\\' | b'\'' | b'n' | b'r' | b't' | b'b', b'\''] =>
+                    return vec![],
+                _ => "unrecognised character escape sequence",
+            }
+        } else {
+            match bytes {
+                [b'\'', 0x20..=0x7e, b'\''] => return vec![],
+                _ => "character constants must be a single ASCII char",
+            }
+        };
+        vec![LocalDMLError {
+            range: token.range,
+            description: description.to_string(),
+        }]
+    }
+
     fn range(&self) -> ZeroRange {
         match self {
             Self::Identifier(token) => token.range(),
@@ -1236,7 +1279,7 @@ pub fn ensure_string_concatenation(expr: &Expression) -> Vec<LocalDMLError> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::test::*;
+    use crate::test_helpers::*;
 
     #[allow(clippy::ptr_arg)]
     fn test_expression_tree(source: &str,

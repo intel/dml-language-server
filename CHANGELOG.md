@@ -4,6 +4,55 @@
 -->
 # Change Log
 
+## 0.9.23
+- The DLS now supports most type-level semantics and lookups
+  - Goto-functionality from, and to, typedefs work
+  - You can goto-type-def on `implement` definitions or references to find their interface typedef
+  - Lookups to, and from, structure type members types (including interface types) work
+  - Lookups through pointers and arrays types work (only on type level)
+  - Lookup to type definitions from locals and method argument symbols and references to the same, generally work
+  - Some conservative type-checking semantics are implemented, offering a minimum of feedback for assignment and overrides
+  - Unknown types are reported, unless they are considered builtin
+  - Various smaller semantics/errors are implemented, related to `bitfield` constructs, templates-as-types, and initializers
+- Fixed a case where the DLS would repeatedly cancel its own in-flight analysis when no import paths could be resolved
+- Fixed a parser crash when using utf-16 wide characters in documentation strings
+- Improved server handling of invalid character literals
+- Fixed bug in template cycle detection that could cause crashes when an object
+  instantiated a template involved in a cycle
+- Fixed bug in parser that could cause hangs when parsing broken 'layout' types
+- Adjusted range for error report related to mismatching `memoized` methods
+- The DLS will now report an error when a method override mismatches `startup` or `independent` qualifiers
+- Adjusted range for error report related to overriding non-default methods
+- The DLS will now report an error if it cannot determine a most-overriding method in an object
+- The DLS will now report ambiguous parameter overrides, even if these are hidden below a valid override
+- The DLS will now report an error if you declare multiple index variables of the same non-'_' name in a declaration
+- The DLS will now report `error` objects using their error message, mimicking DMLC reports more closely
+- Fixed the lookup of various symbols in nested scopes, including in method, switch, `#if`, and `after` scopes
+- Reserved keywords are now correctly allowed as identifiers for several declarations
+- The DLS will no longer report `error` objects in dead code
+- Made the DocumentSymbol request wait for available isolated analysis, removing some cases where clients could cache an empty result
+
+## 0.9.22
+- Fixed an issue in server logging where the large allocations could be made by debug prints even at lower debug levels
+- Fixed false parameter self-conflicts in cases where a parameter could be instantiated through different `#if` clauses
+- Allowed repeated extern declarations without checking type equivalence
+
+## 0.9.21
+- The DLS will now properly not report conflicts between statements in a `#if` and its corresponding `#else` branch
+- The DLS will now consider all `#if` branches on conditions directly based on `dml_1_2` and `dml_1_4` dead or alive appropriately
+- Made error reporting for name collisions more stable
+- Name collisions will now report all combinations of conflicts
+- The DLS will now correctly report `param` declarations directly below a `#if` or `#else` block
+- The server will no longer send an LSP warning if dml-builtins is not found, instead relying on the client to perform this task
+- Fixed incorrect handling of explicit in-object constructs, correcting ranges of some error reports and detection of some linting errors
+- Fixed an issue where the server would sometimes report `progress end` too early
+- Fixed reference-matching for `extern` declarations, goto-functionality around these declarations will now work correctly
+
+## 0.9.20
+- Made GetKnownContexts custom request not wait for analysis results by default, reducing the chances of overfilling workpool capacity while analysises are running.
+- Fix issue where the server would internally format URIs incorrectly in some cases
+- The language server logs will now be in local time of whatever machine they are running on, rather than UTC.
+
 ## 0.9.19
 - Added configuration option to control the max cache size while resolving references in semantic analysis, defaulting to 500MB
 - Added environment variable to control max per-log output length for most logging from the DLS, defaulting to 1000 bytes
@@ -12,7 +61,7 @@
 - Fixed a bug that caused intermittent failures around instantiated templates
 - Added the ability to goto-definition on imports to find the file that was imported
 - Allowed empty `-> ()` type specifier for method returns
-- Replace provisional `explicit\_object\_decls` with `explicit\_object\_extensions`
+- Replace provisional `explicit_object_decls` with `explicit_object_extensions`
 
 ## 0.9.18
 - Fixed a rare case where the DLS would crash when reporting device contexts
@@ -23,12 +72,12 @@
 - The DLS will now report when an ambiguous default call is made
 - Improvements and clarifications to connections between symbols and references,
   for details, see [USAGE.md](USAGE.md).
--- Method declared in unrelated templates in an allowed way will now have their
+  - Method declared in unrelated templates in an allowed way will now have their
    references correctly resolved.
--- Goto-reference on default calls will now go to the methods that may be called.
--- Goto-implementations on templates will now go to all places where they are
+  - Goto-reference on default calls will now go to the methods that may be called.
+  - Goto-implementations on templates will now go to all places where they are
    instantiated.
--- Goto-implementations on objects will now go to all the 'in each' declarations
+  - Goto-implementations on objects will now go to all the 'in each' declarations
    which apply to that object.
 - Added parser support for provisional 'explicit\_method\_decls', note that it has no semantic effect.
 - The DLS will now correctly report missing template names in 'in each' constructs

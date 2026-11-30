@@ -225,6 +225,7 @@ fn dml_kind_to_scip_kind(kind: &DMLSymbolKind) -> ScipSymbolKind {
         DMLSymbolKind::Parameter => ScipSymbolKind::Constant,
         DMLSymbolKind::Constant => ScipSymbolKind::Constant,
         DMLSymbolKind::Extern => ScipSymbolKind::Variable,
+        DMLSymbolKind::Field => ScipSymbolKind::Field,
         DMLSymbolKind::Hook => ScipSymbolKind::Event,
         DMLSymbolKind::Local => ScipSymbolKind::Variable,
         DMLSymbolKind::Loggroup => ScipSymbolKind::Constant,
@@ -543,6 +544,11 @@ fn walk_spec(
             doc,
             namespace, file_data, span_map,
         );
+    }
+
+    for external in &spec.externs {
+        emit_term_symbol(&external.var.object, ScipSymbolKind::Variable,
+                         "extern", namespace, file_data, span_map);
     }
 
     // --- Session variables ---
@@ -868,20 +874,6 @@ fn process_file(
 
     let tl = &analysis.toplevel;
 
-    // Top-level externs (not in StatementSpec)
-    for ext_var in &tl.externs {
-        for var_decl in &ext_var.vars {
-            emit_term_symbol(
-                &var_decl.object,
-                ScipSymbolKind::Variable,
-                "extern",
-                &mut namespace,
-                &mut file_data,
-                span_map,
-            );
-        }
-    }
-
     // Top-level typedefs (not in StatementSpec)
     for typedef in &tl.typedefs {
         // Typedefs are type-like; use a type descriptor.
@@ -918,8 +910,8 @@ fn process_file(
     for loggroup in &tl.loggroups {
         emit_term_symbol(
             &DMLObjectCommon {
-                name: loggroup.name.clone(),
-                span: loggroup.span,
+                name: loggroup.obj.name.clone(),
+                span: loggroup.obj.span,
             },
             ScipSymbolKind::Constant,
             "loggroup",
@@ -1197,7 +1189,7 @@ pub fn build_scip_indices(
 
         let mut tool_info = ToolInfo::new();
         tool_info.name = "dls".to_string();
-        tool_info.version = crate::version();
+        tool_info.version = crate::version().to_owned();
 
         let mut metadata = Metadata::new();
         metadata.tool_info = MessageField::some(tool_info);
@@ -1304,7 +1296,7 @@ pub fn build_scip_index(
         let mut index = Index::new();
         let mut tool_info = ToolInfo::new();
         tool_info.name = "dls".to_string();
-        tool_info.version = crate::version();
+        tool_info.version = crate::version().to_owned();
         let mut metadata = Metadata::new();
         metadata.tool_info = MessageField::some(tool_info);
         metadata.project_root = make_project_root_uri(project_root);

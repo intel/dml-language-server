@@ -9,7 +9,6 @@ use serde::Deserialize;
 use serde_json::json;
 
 use std::collections::{HashMap, HashSet};
-use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::fs;
 use std::sync::atomic::AtomicBool;
@@ -288,7 +287,7 @@ pub struct InitActionContext<O: Output> {
     pub sent_warnings: Arc<Mutex<HashSet<(u64, PathBuf)>>>,
     jobs: Arc<Mutex<Jobs<String>>>,
     pub client_capabilities: Arc<lsp_data::ClientCapabilities>,
-    pub has_notified_missing_builtins: bool,
+
     /// Whether the server is performing cleanup (after having received
     /// 'shutdown' request), just before final 'exit' request.
     pub shut_down: Arc<AtomicBool>,
@@ -393,7 +392,6 @@ impl <O: Output> InitActionContext<O> {
             quiescent: Arc::new(AtomicBool::new(false)),
             prev_changes: Arc::default(),
             client_capabilities: Arc::new(client_capabilities),
-            has_notified_missing_builtins: false,
             //client_supports_cmd_run,
             active_waits: Arc::default(),
             outstanding_requests: Arc::default(),
@@ -404,6 +402,41 @@ impl <O: Output> InitActionContext<O> {
             sent_warnings: Arc::default(),
             device_active_contexts: Arc::default(),
             previously_checked_contexts: Arc::default(),
+        }
+    }
+
+    /// Used in semantic lookup tests to hack together an inited context without going through an actual server
+    #[doc(hidden)]
+    pub fn new_for_testing(
+        analysis: Arc<Mutex<AnalysisStorage>>,
+        vfs: Arc<Vfs>,
+    ) -> InitActionContext<O> {
+        let shut_down = Arc::new(AtomicBool::new(false));
+        let config = Arc::new(Mutex::new(Config::default()));
+        let server_notify = analysis.as_ref().lock().unwrap().notify.clone();
+
+        InitActionContext {
+            analysis,
+            vfs,
+            analysis_queue: Arc::new(AnalysisQueue::init(Arc::clone(&shut_down), server_notify)),
+            current_notifier: Arc::new(Mutex::new(None)),
+            quiescent: Arc::new(AtomicBool::new(false)),
+            workspace_roots: Arc::new(Mutex::new(Vec::new())),
+            cached_path_resolver: Arc::new(Mutex::new(None)),
+            direct_opens: Arc::new(Mutex::new(HashSet::new())),
+            compilation_info: Arc::new(Mutex::new(HashMap::new())),
+            device_active_contexts: Arc::new(Mutex::new(HashSet::new())),
+            previously_checked_contexts: Arc::new(Mutex::new(HashSet::new())),
+            prev_changes: Arc::new(Mutex::new(HashMap::new())),
+            active_waits: Arc::new(Mutex::new(Vec::new())),
+            outstanding_requests: Arc::new(Mutex::new(HashMap::new())),
+            config,
+            lint_config: Arc::new(Mutex::new(LintCfg::default())),
+            sent_warnings: Arc::new(Mutex::new(HashSet::new())),
+            jobs: Arc::new(Mutex::new(Jobs::default())),
+            client_capabilities: Arc::new(ClientCapabilities::default()),
+            shut_down,
+            pid: std::process::id(),
         }
     }
 
@@ -521,11 +554,14 @@ impl <O: Output> InitActionContext<O> {
             // when we have done linting but then turned off the setting
             lint.clear();
         }
-        let files: HashSet<&PathBuf> =
+        let mut files: Vec<&PathBuf> =
             isolated.keys()
             .chain(device.keys())
             .chain(lint.keys())
+            .collect::<HashSet<_>>()
+            .into_iter()
             .collect();
+        files.sort();
         let direct_opens = self.direct_opens.lock().unwrap();
         for file in files {
             let Some(canon_path) = CanonPath::from_path_buf(file.clone())
@@ -543,13 +579,22 @@ impl <O: Output> InitActionContext<O> {
                         .map(|e|e.with_source("dml-lint")))
                 .collect();
             debug!("Reporting errors for {:?}", file);
-            // Sort by line
-            sorted_errors.sort_unstable_by(
-                |e1, e2|if e1.error.span.range > e2.error.span.range {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                });
+            let severity_order = |severity|match severity {
+                Some(lsp_types::DiagnosticSeverity::ERROR) => 0,
+                Some(lsp_types::DiagnosticSeverity::WARNING) => 1,
+                Some(lsp_types::DiagnosticSeverity::INFORMATION) => 2,
+                Some(lsp_types::DiagnosticSeverity::HINT) => 3,
+                Some(_) => 4,
+                None => 5,
+            };
+            sorted_errors.sort_unstable_by(|left, right|
+                left.error.span.range.cmp(&right.error.span.range)
+                    .then_with(||severity_order(left.error.severity)
+                        .cmp(&severity_order(right.error.severity)))
+                    .then_with(||left.error.description
+                        .cmp(&right.error.description))
+                    .then_with(||left.source.cmp(right.source))
+                    .then_with(||left.error.related.cmp(&right.error.related)));
             match parse_uri(file.to_str().unwrap()) {
                 Ok(url) => notifier.notify_publish_diagnostics(
                     PublishDiagnosticsParams::new(
@@ -597,8 +642,7 @@ impl <O: Output> InitActionContext<O> {
                                 });
                             // TODO: For now, ignore flags since we have no
                             // means to pass them to device analysis anyway
-                            compentry.include_paths
-                                .extend(includes.into_iter());
+                            compentry.include_paths.extend(includes);
                         }
                     } else {
                         info!(
@@ -771,7 +815,7 @@ impl <O: Output> InitActionContext<O> {
                     "Analysing".to_string(),
                     out.clone());
                 notifier.notify_end_progress();
-                self.maybe_warn_missing_builtins(out);
+                self.maybe_warn_missing_builtins();
                 *self.current_notifier.lock().unwrap() = None;
             }
         }
@@ -780,18 +824,14 @@ impl <O: Output> InitActionContext<O> {
     // NOTE: Do not call this method from outside the main server loop,
     // as notification/request handlers obtain _copies_ of the context,
     // and not the context itself
-    fn maybe_warn_missing_builtins(&mut self, out: &O) {
-        if !self.has_notified_missing_builtins &&
-            !self.analysis.lock().unwrap().has_client_file(
-                &PathBuf::from("dml-builtins.dml")) {
-                self.has_notified_missing_builtins = true;
-                crate::server::warning_message(
-                    out,
-                    "Unable to find dml-builtins, various essential \
-                     built-in templates, methods, and paramters will \
-                     be unavailable and semantic analysis is likely \
-                     to produce errors as a result".to_string());
-            }
+    fn maybe_warn_missing_builtins(&self) {
+        if !self.analysis.lock().unwrap().has_client_file(
+            &PathBuf::from("dml-builtins.dml")) {
+            info!("Unable to find dml-builtins, various essential \
+                   built-in templates, methods, and paramters will \
+                   be unavailable and semantic analysis is likely \
+                   to produce errors as a result");
+        }
     }
 
     pub fn construct_resolver(&self) -> PathResolver {
@@ -1297,6 +1337,7 @@ impl <O: Output> InitActionContext<O> {
                             achieved = false;
                             break;
                         },
+                    #[allow(clippy::collapsible_match)]
                     AnalysisProgressKind::DeviceDependencies =>
                         if !analysis.device_triggers.get(path)
                         .into_iter().flatten().any(

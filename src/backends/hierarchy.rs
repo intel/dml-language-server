@@ -275,10 +275,7 @@ fn build_param_entry(
         ParamValue::Auto(_) => Some("auto".to_string()),
     });
 
-    let type_name = def.typed.as_ref().and_then(|t| {
-        // DMLType is a ZeroSpan; extract the actual type text
-        source.text_from_span(t)
-    });
+    let type_name = def.typed.as_ref().and_then(|typed| source.text_from_span(&typed.span));
 
     HierarchyParameter {
         scip_name,
