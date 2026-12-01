@@ -253,6 +253,8 @@ impl AnalysisQueue {
                 },
                 Some(QueuedJob::Sentinel) => {
                     trace!("Consumed sentinel");
+                    // The server may have gone to sleep with only the sentinel left.
+                    server_notify.send(ServerToHandle::AnalysisQueueChanged).ok();
                 },
                 None => thread::park(),
             }
@@ -689,9 +691,30 @@ mod tests {
     fn expect(rx: &channel::Receiver<ServerToHandle>,
               what: &str,
               pred: impl Fn(&ServerToHandle) -> bool) {
-        let message = rx.recv_timeout(TIMEOUT)
-            .unwrap_or_else(|e| panic!("no message for {}: {}", what, e));
-        assert!(pred(&message), "expected {}, got {:?}", what, message);
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let message = rx.recv_deadline(deadline)
+                .unwrap_or_else(|e| panic!("no message for {}: {}", what, e));
+            if pred(&message) {
+                return;
+            }
+            assert_eq!(message, ServerToHandle::AnalysisQueueChanged,
+                       "expected {}, got {:?}", what, message);
+        }
+    }
+
+    #[test]
+    fn consuming_the_last_sentinel_wakes_the_server() {
+        let (notify_tx, notify_rx) = channel::unbounded();
+        let queue = AnalysisQueue::init(Arc::new(AtomicBool::new(false)),
+                                        notify_tx);
+
+        queue.enqueue(QueuedJob::Sentinel);
+
+        expect(&notify_rx, "the sentinel removal",
+               |m| *m == ServerToHandle::AnalysisQueueChanged);
+        assert!(!queue.has_work());
+        queue.enqueue(QueuedJob::Terminate);
     }
 
     // Two isolated jobs on the same file are in flight at once. Each job

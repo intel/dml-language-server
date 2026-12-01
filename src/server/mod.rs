@@ -474,6 +474,8 @@ impl<O: Output> LsService<O> {
                         ctx.check_state_waits();
                     }
                 },
+                // The top of the loop rechecks whether analysis is complete.
+                ServerToHandle::AnalysisQueueChanged => (),
             }
         }
     }
@@ -662,6 +664,7 @@ pub enum ServerToHandle {
     LinterDone(CanonPath),
     AnalysisRequest(PathBuf, Option<CanonPath>, CanonPath),
     AnalysisJobExited,
+    AnalysisQueueChanged,
 }
 
 // Indicates how the server should proceed.
