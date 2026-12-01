@@ -2510,14 +2510,22 @@ fn bind_interface_implementations(storage: &SymbolStorage,
 
         object_symbol.lock().unwrap().type_definitions
             .insert(declaration.declaration_span);
-        typedef_symbol.lock().unwrap().references.insert(object.declloc);
+        // Every declaration of the object names the interface
+        let object_declarations: Vec<ZeroSpan> = if object.all_decls.is_empty() {
+            vec![object.declloc]
+        } else {
+            object.all_decls.clone()
+        };
+        typedef_symbol.lock().unwrap().references
+            .extend(object_declarations.iter().copied());
         if object.kind == CompObjectKind::Interface {
             // Members of an interface object are those of its struct type
             object_symbol.lock().unwrap().typed =
                 Some(TypeUse::Declared(*type_id));
             continue;
         }
-        typedef_symbol.lock().unwrap().implementations.insert(object.declloc);
+        typedef_symbol.lock().unwrap().implementations
+            .extend(object_declarations);
 
         let Some(underlying) = declaration.underlying.as_ref() else {
             continue;
