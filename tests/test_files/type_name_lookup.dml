@@ -18,3 +18,6 @@ method use_address(
     address_t address // @goto-type-def[15]->address_t_def
 ) {
 }
+
+typedef struct { } some_type; // @loc[20]=struct_def @goto-ref[20]->struct_use
+session some_type some; // @loc[9]=struct_use @goto-def[9]->struct_def

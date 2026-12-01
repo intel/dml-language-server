@@ -45,3 +45,23 @@ method use_interface() {
     // @goto-def-decl[17]->other_method_def
     thing.other.other_method();
 }
+
+// Every declaration of an object refers to (and implements) its interface
+extern typedef struct {
+// @loc[3]=split_interface_t_def
+// @goto-ref[3]->split_impl_first,split_impl_second,split_iface_first,split_iface_second
+// @goto-impl[3]->split_impl_first,split_impl_second
+} split_interface_t;
+
+// @goto-type-def[11]->split_interface_t_def
+implement split { // @loc[11]=split_impl_first
+}
+implement split { // @loc[11]=split_impl_second
+}
+
+connect split_holder {
+    interface split { // @loc[15]=split_iface_first
+    }
+    interface split { // @loc[15]=split_iface_second
+    }
+}
