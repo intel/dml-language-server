@@ -28,7 +28,7 @@ use crate::analysis::structure::objects::Import;
 use crate::concurrency::JobToken;
 use crate::file_management::CanonPath;
 use crate::vfs::{TextFile, Vfs};
-use crate::server::ServerToHandle;
+use crate::server::{AnalysisOutcome, ServerToHandle};
 
 use crate::logging::{info, debug, trace, error};
 use crossbeam::channel;
@@ -36,22 +36,24 @@ use crossbeam::channel;
 // In-flight jobs are keyed by a per-dispatch id rather than by job hash, since
 // several jobs with the same hash can be in flight at once (a cancelled job
 // keeps running until it notices) and each must only remove its own entry.
-type InFlightJobId = u64;
-// Maps in-process device jobs to their hash, device, and the timestamps of
-// their dependencies
-type InFlightDeviceJobTracker = HashMap<InFlightJobId,
-                                        (u64, CanonPath,
-                                         HashMap<CanonPath, SystemTime>)>;
-type InFlightIsolatedJobTracker = HashMap<InFlightJobId, CanonPath>;
+pub type InFlightJobId = u64;
+
+#[derive(Debug)]
+enum DispatchedJob {
+    Device { hash: u64, root: CanonPath, bases: HashMap<CanonPath, SystemTime> },
+    Isolated(CanonPath),
+    Linter,
+}
+
+#[derive(Default)]
+struct QueueState {
+    queued: Vec<QueuedJob>,
+    dispatched: HashMap<InFlightJobId, DispatchedJob>,
+}
 // Queue up analysis tasks and execute them on the same thread (this is slower
 // than executing in parallel, but allows us to skip indexing tasks).
 pub struct AnalysisQueue {
-    queue: Arc<Mutex<Vec<QueuedJob>>>,
-    // Need this so we do not queue up redundant jobs
-    // TODO: Allow us to cancel in-flight jobs if they are going to be
-    // made redundant by a later job
-    device_tracker: Arc<Mutex<InFlightDeviceJobTracker>>,
-    isolated_tracker: Arc<Mutex<InFlightIsolatedJobTracker>>,
+    state: Arc<Mutex<QueueState>>,
     // Handle to the worker thread where we handle analysis tasks.
     worker_thread: Thread,
 }
@@ -59,23 +61,15 @@ pub struct AnalysisQueue {
 impl AnalysisQueue {
     // Create a new queue and start the worker thread.
     pub fn init(no_more_work: Arc<AtomicBool>, server_notify: channel::Sender<ServerToHandle>) -> AnalysisQueue {
-        let queue = Arc::default();
-        let device_tracker = Arc::default();
-        let isolated_tracker = Arc::default();
+        let state = Arc::default();
         let worker_thread = thread::spawn({
-            let queue = Arc::clone(&queue);
-            let device_tracker = Arc::clone(&device_tracker);
-            let isolated_tracker = Arc::clone(&isolated_tracker);
-            || AnalysisQueue::run_worker_thread(no_more_work,
-                                                queue,
-                                                device_tracker,
-                                                isolated_tracker,
-                                                server_notify)
+            let state = Arc::clone(&state);
+            move || AnalysisQueue::run_worker_thread(no_more_work, state, server_notify)
         })
         .thread()
         .clone();
 
-        AnalysisQueue { queue, worker_thread, device_tracker, isolated_tracker }
+        AnalysisQueue { state, worker_thread }
     }
 
     pub fn enqueue_linter_job(&self,
@@ -135,9 +129,12 @@ impl AnalysisQueue {
             Ok(newjob) => {
                 // Skip if an in-flight job already covers these bases,
                 // i.e. no base is missing from it or newer than in it
-                let covered = self.device_tracker.lock().unwrap().values()
-                    .filter(|(hash, _, _)| *hash == newjob.hash)
-                    .any(|(_, _, previous_bases)| newjob.bases.iter().all(
+                let covered = self.state.lock().unwrap().dispatched.values()
+                    .filter_map(|job| match job {
+                        DispatchedJob::Device { hash, bases, .. } if *hash == newjob.hash => Some(bases),
+                        _ => None,
+                    })
+                    .any(|previous_bases| newjob.bases.iter().all(
                         |base| previous_bases.get(&base.stored.path)
                             .is_some_and(|old_base_timestamp|
                                          !timestamp_is_newer(
@@ -163,7 +160,8 @@ impl AnalysisQueue {
         trace!("enqueue job");
 
         {
-            let mut queue = self.queue.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            let queue = &mut state.queued;
             // Remove any analysis jobs which this job obsoletes.
             trace!("Pre-prune queue len: {}", queue.len());
             queue.retain(|j|j.hash() != queuedjob.hash());
@@ -175,9 +173,7 @@ impl AnalysisQueue {
     }
 
     fn run_worker_thread(no_more_work: Arc<AtomicBool>,
-                         queue: Arc<Mutex<Vec<QueuedJob>>>,
-                         device_tracker: Arc<Mutex<InFlightDeviceJobTracker>>,
-                         isolated_tracker: Arc<Mutex<InFlightIsolatedJobTracker>>,
+                         state: Arc<Mutex<QueueState>>,
                          server_notify: channel::Sender<ServerToHandle>) {
         let mut next_job_id: InFlightJobId = 0;
         loop {
@@ -185,178 +181,82 @@ impl AnalysisQueue {
                 thread::park();
                 continue;
             }
+            let job = {
+                let mut state = state.lock().unwrap();
+                if state.queued.is_empty() {
+                    drop(state);
+                    thread::park();
+                    continue;
+                }
+                let job = state.queued.remove(0);
+                let dispatched = match &job {
+                    QueuedJob::DeviceAnalysisJob(job) => DispatchedJob::Device {
+                        hash: job.hash,
+                        root: job.root.path.clone(),
+                        bases: job.bases.iter().map(|base| (base.stored.path.clone(), base.timestamp)).collect(),
+                    },
+                    QueuedJob::IsolatedAnalysisJob(job) => DispatchedJob::Isolated(job.path.clone()),
+                    QueuedJob::FileLinterJob(_) => DispatchedJob::Linter,
+                    QueuedJob::Terminate => return,
+                };
+                state.dispatched.insert(next_job_id, dispatched);
+                job
+            };
             let job_id = next_job_id;
             next_job_id += 1;
-            let job = {
-                let mut queue = queue.lock().unwrap();
-                if queue.is_empty() {
-                    trace!("Worker thread: Queue empty");
-                    None
-                } else {
-                    // We peek first here, so we can make sure the job is always
-                    // either in the queue or the flight tracker, and as such
-                    // we avoid double job queueing
-                    match queue.first() {
-                        Some(QueuedJob::DeviceAnalysisJob(job)) => {
-                            device_tracker.lock().unwrap().insert(
-                                job_id,
-                                (job.hash,
-                                 job.root.path.clone(),
-                                 job.bases.iter().map(
-                                     |base|(base.stored.path.clone(),
-                                            base.timestamp)).collect()));
-                        },
-                        Some(QueuedJob::IsolatedAnalysisJob(job)) => {
-                            isolated_tracker.lock().unwrap()
-                                .insert(job_id, job.path.clone());
-                        },
-                        _ => (),
-                    }
-
-                    let job = queue.remove(0);
-                    match &job {
-                        QueuedJob::IsolatedAnalysisJob(_) |
-                        QueuedJob::DeviceAnalysisJob(_) |
-                        QueuedJob::FileLinterJob(_) =>
-                            queue.push(QueuedJob::Sentinel),
-                        _ => (),
-                    }
-
-                    Some(job)
-                }
+            let synchronous = matches!(job, QueuedJob::FileLinterJob(_));
+            let notify = server_notify.clone();
+            let run = move || {
+                let outcome = match job {
+                    QueuedJob::IsolatedAnalysisJob(job) => job.process(),
+                    QueuedJob::DeviceAnalysisJob(job) => job.process(),
+                    QueuedJob::FileLinterJob(job) => job.process(),
+                    QueuedJob::Terminate => unreachable!(),
+                };
+                notify.send(ServerToHandle::JobFinished(job_id, outcome)).ok();
             };
-
-            match job {
-                Some(QueuedJob::Terminate) => return,
-                Some(QueuedJob::IsolatedAnalysisJob(job)) => {
-                    thread::spawn({
-                        let iso_tracker = Arc::clone(&isolated_tracker);
-                        let notify = server_notify.clone();
-                        move ||{
-                            let res = job.process();
-                            iso_tracker.lock().unwrap().remove(&job_id);
-                            notify.send(res).ok();
-                        }});
-                },
-                Some(QueuedJob::FileLinterJob(job)) => {
-                    server_notify.send(job.process()).ok();
-                },
-                Some(QueuedJob::DeviceAnalysisJob(job)) => {
-                    thread::spawn({
-                        let dev_tracker = Arc::clone(&device_tracker);
-                        let notify = server_notify.clone();
-                        move ||{
-                            let res = job.process();
-                            dev_tracker.lock().unwrap().remove(&job_id);
-                            notify.send(res).ok();
-                        }});
-                },
-                Some(QueuedJob::Sentinel) => {
-                    trace!("Consumed sentinel");
-                },
-                None => thread::park(),
+            if synchronous {
+                run();
+            } else {
+                thread::spawn(run);
             }
         }
+    }
+
+    pub(crate) fn retire(&self, job_id: InFlightJobId) {
+        let removed = self.state.lock().unwrap().dispatched.remove(&job_id);
+        assert!(removed.is_some());
     }
 
     pub fn has_work(&self) -> bool {
-        let queue_lock = self.queue.lock().unwrap();
-        let device_lock = self.device_tracker.lock().unwrap();
-        let isolated_lock = self.isolated_tracker.lock().unwrap();
-        let has_work = !queue_lock.is_empty()
-            || !device_lock.is_empty()
-            || !isolated_lock.is_empty();
-        if has_work {
-            trace!("Queue still has work ({:?}, {:?}, {:?})",
-                   queue_lock, device_lock, isolated_lock);
-        }
-        has_work
+        let state = self.state.lock().unwrap();
+        !state.queued.is_empty() || !state.dispatched.is_empty()
     }
 
     pub fn has_isolated_work(&self) -> bool {
-        {
-            let queue_lock = self.queue.lock().unwrap();
-            for job in queue_lock.iter() {
-                if matches!(job, QueuedJob::IsolatedAnalysisJob(_)) {
-                    return true;
-                }
-            }
-        }
-        let isolated_lock = self.isolated_tracker.lock().unwrap();
-        !isolated_lock.is_empty()
+        let state = self.state.lock().unwrap();
+        state.queued.iter().any(|job| matches!(job, QueuedJob::IsolatedAnalysisJob(_)))
+            || state.dispatched.values().any(|job| matches!(job, DispatchedJob::Isolated(_)))
     }
 
     pub fn has_device_work(&self) -> bool {
-        {
-            let queue_lock = self.queue.lock().unwrap();
-            for job in queue_lock.iter() {
-                if matches!(job, QueuedJob::DeviceAnalysisJob(_)) {
-                    return true;
-                }
-            }
-        }
-        let device_lock = self.device_tracker.lock().unwrap();
-        !device_lock.is_empty()
+        let state = self.state.lock().unwrap();
+        state.queued.iter().any(|job| matches!(job, QueuedJob::DeviceAnalysisJob(_)))
+            || state.dispatched.values().any(|job| matches!(job, DispatchedJob::Device { .. }))
     }
 
     pub fn working_on_isolated_for_paths(&self, paths: &HashSet<CanonPath>)
                                          -> bool {
-        {
-            let queue_lock = self.queue.lock().unwrap();
-            for job in queue_lock.iter() {
-                if let QueuedJob::IsolatedAnalysisJob(ijob) = job {
-                    if paths.contains(&ijob.path) {
-                        trace!("Detected there is still isolated \
-                                work in queue on {:?}",
-                               &ijob.path);
-                        return true;
-                    }
-                }
-            }
-        }
-        {
-            let isolated_lock = self.isolated_tracker.lock().unwrap();
-            for (_, path) in isolated_lock.iter() {
-                if paths.contains(path) {
-                    trace!("Detected there is still isolated \
-                            work in-flight on {:?}",
-                           path);
-                    return true;
-                }
-            }
-        }
-
-        false
+        let state = self.state.lock().unwrap();
+        state.queued.iter().any(|job| matches!(job, QueuedJob::IsolatedAnalysisJob(job) if paths.contains(&job.path)))
+            || state.dispatched.values().any(|job| matches!(job, DispatchedJob::Isolated(path) if paths.contains(path)))
     }
     // NOTE: it is caller responsibility to check for device dependencies
     pub fn working_on_device_for_paths(&self, paths: &HashSet<CanonPath>)
                                        -> bool {
-        {
-            let queue_lock = self.queue.lock().unwrap();
-            for job in queue_lock.iter() {
-                if let QueuedJob::DeviceAnalysisJob(ijob) = job {
-                    if paths.contains(&ijob.root.path) {
-                        trace!("Detected there is still device \
-                                work in queue on {:?}",
-                               &ijob.root.path);
-                        return true;
-                    }
-                }
-            }
-        }
-        {
-            let device_lock = self.device_tracker.lock().unwrap();
-            for (_, path, _) in device_lock.values() {
-                if paths.contains(path) {
-                    trace!("Detected there is still device \
-                            work in-flight on {:?}",
-                           path);
-                    return true;
-                }
-            }
-        }
-
-        false
+        let state = self.state.lock().unwrap();
+        state.queued.iter().any(|job| matches!(job, QueuedJob::DeviceAnalysisJob(job) if paths.contains(&job.root.path)))
+            || state.dispatched.values().any(|job| matches!(job, DispatchedJob::Device { root, .. } if paths.contains(root)))
     }
 }
 
@@ -364,8 +264,9 @@ impl RefUnwindSafe for AnalysisQueue {}
 
 impl Drop for AnalysisQueue {
     fn drop(&mut self) {
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.push(QueuedJob::Terminate);
+        if let Ok(mut state) = self.state.lock() {
+            state.queued.push(QueuedJob::Terminate);
+            self.worker_thread.unpark();
         }
     }
 }
@@ -375,7 +276,6 @@ enum QueuedJob {
     IsolatedAnalysisJob(Box<IsolatedAnalysisJob>),
     FileLinterJob(Box<LinterJob>),
     DeviceAnalysisJob(Box<DeviceAnalysisJob>),
-    Sentinel,
     Terminate,
 }
 
@@ -402,7 +302,6 @@ impl QueuedJob {
         match self {
             QueuedJob::IsolatedAnalysisJob(job) => Some(job.hash),
             QueuedJob::DeviceAnalysisJob(job) => Some(job.hash),
-            QueuedJob::Sentinel => Some(0),
             QueuedJob::FileLinterJob(job) => { Some(job.hash) },
             QueuedJob::Terminate => None,
         }
@@ -451,7 +350,7 @@ impl IsolatedAnalysisJob {
         })
     }
 
-    fn process(self) -> ServerToHandle {
+    fn process(self) -> AnalysisOutcome {
         info!("Started work on isolated analysis of {}", self.path.as_str());
         match IsolatedAnalysis::new(&self.path,
                                     &self.client_path,
@@ -467,7 +366,7 @@ impl IsolatedAnalysisJob {
                 self.report.send(TimestampedStorage::make_timestamped(
                     self.timestamp,
                     analysis)).ok();
-                return ServerToHandle::IsolatedAnalysisDone(
+                return AnalysisOutcome::IsolatedAnalysisDone(
                     self.path.clone(),
                     new_context,
                     import_paths
@@ -481,7 +380,7 @@ impl IsolatedAnalysisJob {
                 debug!("Isolated analysis of {} was cancelled", self.path.as_str());
             }
         }
-        ServerToHandle::AnalysisJobExited
+        AnalysisOutcome::AnalysisJobExited
     }
 }
 
@@ -559,7 +458,7 @@ impl DeviceAnalysisJob {
         })
     }
 
-    fn process(self) -> ServerToHandle{
+    fn process(self) -> AnalysisOutcome {
         let root_path = self.root.path.clone();
         info!("Started work on deviceanalysis of {:?}, depending on {:?}",
               self.root.path,
@@ -576,7 +475,7 @@ impl DeviceAnalysisJob {
                 self.report.send(TimestampedStorage::make_timestamped(
                     self.timestamp,
                     analysis)).ok();
-                return ServerToHandle::DeviceAnalysisDone(path);
+                return AnalysisOutcome::DeviceAnalysisDone(path);
             },
             // In general, an analysis shouldn't fail to be created
             Err(AnalysisError::VFSError(e)) => {
@@ -587,7 +486,7 @@ impl DeviceAnalysisJob {
                 debug!("Device analysis of {} was cancelled", root_path.as_str());
             }
         }
-        ServerToHandle::AnalysisJobExited
+        AnalysisOutcome::AnalysisJobExited
     }
 }
 
@@ -632,7 +531,7 @@ impl LinterJob {
         }
     }
 
-    fn process(self) -> ServerToHandle{
+    fn process(self) -> AnalysisOutcome {
         debug!("Started work on isolated linting of {:?}", self.file);
         match LinterAnalysis::new(&self.file,
                                   self.content,
@@ -643,7 +542,7 @@ impl LinterJob {
                 self.report.send(TimestampedStorage::make_timestamped(
                     self.timestamp,
                     analysis)).ok();
-                return ServerToHandle::LinterDone(self.file.clone());
+                return AnalysisOutcome::LinterDone(self.file.clone());
             },
             Err(AnalysisError::VFSError(e)) => {
                 error!("Failed to create isolated linter analysis: {}", e);
@@ -652,7 +551,7 @@ impl LinterJob {
                 debug!("Linter analysis of {} was cancelled", self.file.as_str());
             }
         }
-        ServerToHandle::AnalysisJobExited
+        AnalysisOutcome::AnalysisJobExited
     }
 }
 
@@ -674,7 +573,7 @@ mod tests {
     }
 
     fn no_isolated_job_queued(queue: &AnalysisQueue) -> bool {
-        !queue.queue.lock().unwrap().iter()
+        !queue.state.lock().unwrap().queued.iter()
             .any(|job| matches!(job, QueuedJob::IsolatedAnalysisJob(_)))
     }
 
@@ -686,12 +585,42 @@ mod tests {
             .join("analysis_queue.rs")
     }
 
-    fn expect(rx: &channel::Receiver<ServerToHandle>,
-              what: &str,
-              pred: impl Fn(&ServerToHandle) -> bool) {
-        let message = rx.recv_timeout(TIMEOUT)
-            .unwrap_or_else(|e| panic!("no message for {}: {}", what, e));
-        assert!(pred(&message), "expected {}, got {:?}", what, message);
+    fn expect_completion(rx: &channel::Receiver<ServerToHandle>, what: &str,
+                         pred: impl Fn(&AnalysisOutcome) -> bool) -> InFlightJobId {
+        match rx.recv_timeout(TIMEOUT).expect(what) {
+            ServerToHandle::JobFinished(id, outcome) if pred(&outcome) => id,
+            other => panic!("expected {}, got {:?}", what, other),
+        }
+    }
+
+    #[test]
+    fn linter_counts_as_work_until_completion_is_handled() {
+        let file = existing_file();
+        let path = CanonPath::from_path_buf(file.clone()).unwrap();
+        let vfs = Vfs::new();
+        vfs.set_file(&path, "dml 1.4;\ndevice dev;\n");
+        let (_job, token) = ConcurrentJob::new();
+        let ast = IsolatedAnalysis::new(&path, &file, vfs.snapshot_file(&path).unwrap(),
+                                        token.status.clone())
+            .unwrap_or_else(|_| panic!("failed to build isolated analysis for linting"));
+        let (notify_tx, notify_rx) = channel::unbounded();
+        let (report_tx, report_rx) = channel::bounded(0);
+        let mut storage = AnalysisStorage::init(notify_tx.clone());
+        storage.report = report_tx;
+        storage.isolated_analysis.insert(path.clone(), TimestampedStorage::make_timestamped(
+            SystemTime::now(), ast));
+        let queue = AnalysisQueue::init(Arc::new(AtomicBool::new(false)), notify_tx);
+        assert!(queue.enqueue_linter_job(&mut storage, LintCfg::default(), &vfs,
+                                         path.clone(), token));
+
+        wait_until("the linter is dispatched", || queue.state.lock().unwrap().queued.is_empty());
+        assert!(queue.has_work());
+        report_rx.recv_timeout(TIMEOUT).expect("no lint result");
+        let id = expect_completion(&notify_rx, "lint completion",
+            |msg| matches!(msg, AnalysisOutcome::LinterDone(file) if *file == path));
+        assert!(queue.has_work(), "completion has not been handled yet");
+        queue.retire(id);
+        assert!(!queue.has_work());
     }
 
     // Two isolated jobs on the same file are in flight at once. Each job
@@ -730,8 +659,9 @@ mod tests {
 
         older_report_rx.recv_timeout(TIMEOUT)
             .expect("no result from the older job");
-        expect(&notify_rx, "the older job's analysis",
-               |m| matches!(m, ServerToHandle::IsolatedAnalysisDone(..)));
+        let older_id = expect_completion(&notify_rx, "the older job's analysis",
+            |msg| matches!(msg, AnalysisOutcome::IsolatedAnalysisDone(..)));
+        queue.retire(older_id);
         // The newer job is still blocked reporting its result.
         assert!(queue.has_isolated_work());
         assert!(queue.working_on_isolated_for_paths(&paths));
@@ -739,8 +669,10 @@ mod tests {
 
         newer_report_rx.recv_timeout(TIMEOUT)
             .expect("no result from the newer job");
-        expect(&notify_rx, "the newer job's analysis",
-               |m| matches!(m, ServerToHandle::IsolatedAnalysisDone(..)));
+        let newer_id = expect_completion(&notify_rx, "the newer job's analysis",
+            |msg| matches!(msg, AnalysisOutcome::IsolatedAnalysisDone(..)));
+        assert_ne!(older_id, newer_id);
+        queue.retire(newer_id);
         assert!(!queue.has_isolated_work());
         assert!(!queue.working_on_isolated_for_paths(&paths));
         wait_until("the queue has no work", || !queue.has_work());
@@ -767,8 +699,10 @@ mod tests {
         assert!(queue.enqueue_isolated_job(&mut storage, &vfs, None,
                                            path, file, token));
 
-        expect(&notify_rx, "the cancelled job's exit",
-               |m| *m == ServerToHandle::AnalysisJobExited);
+        let id = expect_completion(&notify_rx, "the cancelled job's exit",
+            |msg| *msg == AnalysisOutcome::AnalysisJobExited);
+        assert!(queue.has_work());
+        queue.retire(id);
         assert!(storage.results.try_recv().is_err());
         assert!(!queue.has_isolated_work());
         assert!(!queue.working_on_isolated_for_paths(&paths));

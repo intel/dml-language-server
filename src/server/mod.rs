@@ -392,10 +392,21 @@ impl<O: Output> LsService<O> {
                     }
                 },
                 ServerToHandle::ExitCode(code) => return code,
-                ServerToHandle::IsolatedAnalysisDone(path, context,
-                                                     requests) => {
-                    trace!("Received isolated analysis of {:?}", path);
+                ServerToHandle::AnalysisRequest(importpath, context, source) => {
                     if let ActionContext::Init(ctx) = &mut self.ctx {
+                        if !ctx.config.lock().unwrap().suppress_imports {
+                            trace!("Analysing imported file {:?}", importpath);
+                            ctx.isolated_analyze(
+                                &importpath, Some(source), context, &self.output);
+                        }
+                    }
+                },
+                ServerToHandle::JobFinished(job_id, outcome) => {
+                    let ActionContext::Init(ctx) = &mut self.ctx else { unreachable!(); };
+                    ctx.retire_analysis_job(job_id);
+                    match outcome {
+                    AnalysisOutcome::IsolatedAnalysisDone(path, context, requests) => {
+                        trace!("Received isolated analysis of {:?}", path);
                         // hack where we try to activate a device context
                         // as early as we possibly can, unless device context
                         // mode _requires_ that we wait
@@ -442,36 +453,17 @@ impl<O: Output> LsService<O> {
                         }
                         ctx.maybe_trigger_lint_analysis(&path, &self.output);
                         ctx.check_state_waits();
-                    }
-                },
-                ServerToHandle::DeviceAnalysisDone(path) => {
-                    trace!("Received device analysis of {:?}", path);
-                    if let ActionContext::Init(ctx) = &mut self.ctx {
+                    },
+                    AnalysisOutcome::DeviceAnalysisDone(path) => {
+                        trace!("Received device analysis of {:?}", path);
                         ctx.report_errors(&self.output);
                         ctx.check_state_waits();
-                    }
-                },
-                ServerToHandle::LinterDone(path) => {
-                    trace!("Received linter analysis of {:?}", path);
-                    if let ActionContext::Init(ctx) = &mut self.ctx {
+                    },
+                    AnalysisOutcome::LinterDone(path) => {
+                        trace!("Received linter analysis of {:?}", path);
                         ctx.report_errors(&self.output);
-                    }
-                },
-                ServerToHandle::AnalysisRequest(importpath, context, source) => {
-                    if let ActionContext::Init(ctx) = &mut self.ctx {
-                        if !ctx.config.lock().unwrap().to_owned().suppress_imports {
-                            trace!("Analysing imported file {}",
-                               &importpath.to_str().unwrap());
-                            ctx.isolated_analyze(
-                                &importpath, Some(source), context, &self.output);
-                        }
-                    }
-                },
-                // Sent after a job has left the in-flight trackers, but without
-                // a result that must be handled
-                ServerToHandle::AnalysisJobExited => {
-                    if let ActionContext::Init(ctx) = &mut self.ctx {
-                        ctx.check_state_waits();
+                    },
+                    AnalysisOutcome::AnalysisJobExited => ctx.check_state_waits(),
                     }
                 },
             }
@@ -657,10 +649,15 @@ pub enum ServerToHandle {
     ClientMessage(RawMessage),
     ClientResponse(RawResponse),
     ExitCode(i32),
+    AnalysisRequest(PathBuf, Option<CanonPath>, CanonPath),
+    JobFinished(crate::actions::analysis_queue::InFlightJobId, AnalysisOutcome),
+}
+
+#[derive(PartialEq, Debug)]
+pub enum AnalysisOutcome {
     IsolatedAnalysisDone(CanonPath, Option<CanonPath>, Vec<PathBuf>),
     DeviceAnalysisDone(CanonPath),
     LinterDone(CanonPath),
-    AnalysisRequest(PathBuf, Option<CanonPath>, CanonPath),
     AnalysisJobExited,
 }
 
