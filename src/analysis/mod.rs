@@ -2514,7 +2514,7 @@ fn bind_interface_implementations(storage: &SymbolStorage,
         let object_declarations: Vec<ZeroSpan> = if object.all_decls.is_empty() {
             vec![object.declloc]
         } else {
-            object.all_decls.clone()
+            object.all_decls.iter().map(|d|*d.loc_span()).collect()
         };
         typedef_symbol.lock().unwrap().references
             .extend(object_declarations.iter().copied());
