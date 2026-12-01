@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use crate::actions::analysis_storage::AnalysisStorage;
-use crate::actions::analysis_queue::AnalysisQueue;
+use crate::actions::analysis_queue::{AnalysisQueue, InFlightJobId};
 use crate::actions::progress::{AnalysisProgressNotifier,
                                AnalysisDiagnosticsNotifier,
                                DiagnosticsNotifier,
@@ -759,6 +759,10 @@ impl <O: Output> InitActionContext<O> {
             new_notifier.notify_begin_progress();
         }
     }
+    pub(crate) fn retire_analysis_job(&self, job_id: InFlightJobId) {
+        self.analysis_queue.retire(job_id);
+    }
+
     pub fn maybe_end_progress(&mut self, out: &O) {
         if !self.analysis_queue.has_work() {
             // Need the scope here to succesfully drop the guard lock before
