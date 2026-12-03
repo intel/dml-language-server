@@ -1,0 +1,22 @@
+// Mock file used for scip tests
+
+dml 1.4;
+loggroup activity;
+extern typedef struct { uint64 value; } telemetry_interface_t;
+typedef uint64 counter_t;
+extern uint64 observed;
+constant limit = 8;
+
+template counter {
+    saved uint64 total;
+    session uint64 previous;
+    method update(uint64 amount) default {
+        previous = total;
+        total = amount;
+    }
+}
+template counted is counter {
+    param threshold default limit;
+}
+
+typedef struct { counter_t value; } sample_t;

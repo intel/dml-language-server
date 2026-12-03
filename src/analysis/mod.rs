@@ -2471,7 +2471,7 @@ fn populate_symbol_types(maker: &SymbolMaker,
 
 fn new_symbol_from_object(maker: &SymbolMaker,
                           object: &DMLCompositeObject) -> SymbolRef {
-    let all_decl_defs = &object.all_decls;
+    let all_decl_defs: Vec<ZeroSpan> = object.all_decls.iter().map(|spec|*spec.loc_span()).collect();
     symbol_ref!(
         maker,
         object.declloc,
@@ -2514,7 +2514,7 @@ fn bind_interface_implementations(storage: &SymbolStorage,
         let object_declarations: Vec<ZeroSpan> = if object.all_decls.is_empty() {
             vec![object.declloc]
         } else {
-            object.all_decls.clone()
+            object.all_decls.iter().map(|d|*d.loc_span()).collect()
         };
         typedef_symbol.lock().unwrap().references
             .extend(object_declarations.iter().copied());

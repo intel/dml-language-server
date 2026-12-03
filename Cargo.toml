@@ -68,6 +68,9 @@ subprocess = "1.0"
 thiserror = "2.0"
 time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
 urlencoding = "2.1"
+scip = "0.7"
+protobuf = "3"
+walkdir = "2"
 heck = "0.5"
 
 [features]
