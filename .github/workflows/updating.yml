@@ -2,6 +2,7 @@ name: Update Dependencies
 on:
   schedule:
     - cron:  '0 1 * * *'
+  workflow_dispatch:
 env:
   CARGO_TERM_COLOR: always
   rust_version: 1.100.0
