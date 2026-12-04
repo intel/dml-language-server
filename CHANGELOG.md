@@ -4,6 +4,9 @@
 -->
 # Change Log
 
+## 0.9.24
+
+
 ## 0.9.23
 - The DLS now supports most type-level semantics and lookups
   - Goto-functionality from, and to, typedefs work
