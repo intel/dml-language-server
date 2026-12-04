@@ -1,0 +1,86 @@
+name: Update Dependencies
+on:
+  schedule:
+    - cron:  '0 1 * * *'
+env:
+  CARGO_TERM_COLOR: always
+  rust_version: 1.100.0
+  log-dir: post-update-logs
+
+jobs:
+  update-dep:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: versions
+        run: |
+          rustup default ${{ env.rust_version }}
+          rustup --version
+          cargo --version
+          rustc --version
+
+      - name: Update dependencies
+        run: |
+          cargo update > pr_body.txt 2>&1
+
+      - name: Prepare log dir
+        run: mkdir -p ${{ env.log-dir }}
+
+      - name: Check Lockfile
+        shell: bash
+        if: ${{ success() || failure() }}
+        run: |
+         cargo check --all-features --all-targets --locked 2>&1 | tee -a ${{ env.log-dir }}/lockfile-log
+
+      - name: Build
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release --verbose 2>&1 | tee -a ${{ env.log-dir }}/build.log
+
+      - name: Test
+        id: test
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --features fuzzing --verbose  2>&1 | tee -a ${{ env.log-dir }}/test.log
+
+      - name: Audit Deny
+        shell: bash
+        if: ${{ success() || failure() }}
+        run: |
+          cargo install cargo-deny
+          cargo deny --version
+          set -o pipefail
+          cargo deny check  2>&1 | tee -a ${{ env.log-dir }}/deny-log
+
+      - name: Audit Outdated
+        shell: bash
+        if: ${{ success() || failure() }}
+        run: |
+          cargo install --locked cargo-outdated
+          cargo outdated --version
+          set -o pipefail
+          cargo outdated --ignore $(paste -sd "," Cargo_Outdated_Ignore)  --exit-code 1 2>&1 | tee -a ${{ env.log-dir }}/outdated-log
+
+      - name: Upload logs
+        if: ${{ success() || failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-scan-logs
+          overwrite: true
+          path: ${{ env.log-dir }}
+
+      - name: Create Pull Request
+        uses: peter-evans/create-pull-request@v8
+        with:
+            commit-message: Update .lock dependencies
+            title: Update dependencies
+            body-path: pr_body.txt
+            branch: automated-update-dependencies
+            delete-branch: true
+            add-paths: Cargo.lock
