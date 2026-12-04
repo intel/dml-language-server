@@ -85,3 +85,4 @@ jobs:
             branch: automated-update-dependencies
             delete-branch: true
             add-paths: Cargo.lock
+            reviewers: JonatanWaern
