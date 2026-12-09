@@ -77,4 +77,4 @@ fuzzing = []
 
 [dev-dependencies]
 rand = "0.10"
-walkdir = "2"
+walkdir = "3"
