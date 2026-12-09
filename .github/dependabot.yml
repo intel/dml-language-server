@@ -6,3 +6,6 @@ updates:
     interval: "daily"
   allow:
    - dependency-type: all
+
+  cooldown:
+    default-days: 0
