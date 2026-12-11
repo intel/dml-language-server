@@ -81,7 +81,13 @@ impl BlockingNotificationAction for DidOpenTextDocument {
         debug!("on_open: {:?}", params.text_document.uri);
         let file_path = parse_file_path!(&params.text_document.uri, "on_open")?;
         ctx.reset_change_version(&file_path);
-        ctx.vfs.set_file(&file_path, &params.text_document.text);
+        if let Some(path) = CanonPath::from_path_buf(file_path.clone()) {
+            if ctx.vfs.set_file(&path, &params.text_document.text) {
+                ctx.analysis.lock().unwrap().mark_file_dirty(&path);
+            }
+        } else {
+            ctx.vfs.set_file(&file_path, &params.text_document.text);
+        }
         ctx.add_direct_open(file_path.to_path_buf());
         if !ctx.config.lock().unwrap().analyse_on_save {
             ctx.isolated_analyze(&file_path, None, None, &out);

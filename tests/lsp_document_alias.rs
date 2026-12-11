@@ -191,6 +191,7 @@ fn open_replaces_cached_import(directory: &str) {
     assert_eq!(session.definition(&device, 3, 12)["range"]["start"]["line"], 1);
     let library = session.uri(directory, "library.dml");
     session.open(&library, "dml 1.4;\n\nparam a = changed;\nparam changed = 8;\n", 1);
+    session.wait_for_analysis();
     let location = session.definition(&library, 2, 10);
     assert_eq!(location["range"], json!({"start":{"line":3,"character":6},"end":{"line":3,"character":13}}));
     assert_eq!(location["uri"], library);
