@@ -66,9 +66,9 @@ macro_rules! wait_for_device_path {
 
 macro_rules! make_canon_path {
     ($path: expr) => {
-        CanonPath::try_from_path_buf($path)
-            .map_err(|e|ResponseError::Message(
-                rpc_error_code(StandardError::InternalError),
+        $crate::file_management::CanonPath::try_from_path_buf($path)
+            .map_err(|e|$crate::server::ResponseError::Message(
+                $crate::actions::rpc_error_code(jsonrpc::error::StandardError::InternalError),
                 format!("Could not canonicalize file path: '{}'", e)))
     }
 }
@@ -1194,11 +1194,12 @@ impl <O: Output> InitActionContext<O> {
             .ok()?;
         // run this through pos_to_span once to get the word range, then return
         // the front of it
-        Some(self.convert_pos_to_span(file_path, params.position)
+        let canon_path = CanonPath::from_path_buf(file_path)?;
+        Some(self.convert_pos_to_span(canon_path, params.position)
              .start_position())
     }
 
-    fn convert_pos_to_span(&self, file_path: PathBuf, pos: Position) -> Span {
+    fn convert_pos_to_span(&self, file_path: CanonPath, pos: Position) -> Span {
         trace!("convert_pos_to_span: {:?} {:?}", file_path, pos);
 
         let pos = ls_util::position_to_dls(pos);
@@ -1211,7 +1212,7 @@ impl <O: Output> InitActionContext<O> {
         Span::from_positions(
             span::Position::new(pos.row, start),
             span::Position::new(pos.row, end),
-            file_path,
+            file_path.to_path_buf(),
         )
     }
 

@@ -21,7 +21,7 @@ pub fn tooltip<O: Output>(
     params: &TextDocumentPositionParams,
 ) -> Result<Tooltip, ResponseError> {
     let hover_file_path = parse_file_path!(&params.text_document.uri, "hover")?;
-    let hover_span = ctx.convert_pos_to_span(hover_file_path, params.position);
+    let hover_span = ctx.convert_pos_to_span(make_canon_path!(hover_file_path)?, params.position);
     // TODO: sort out how to handle hovers, and what info they should provide
     let contents = vec![];
     trace!("tooltip: contents.len: {}", contents.len());

@@ -3,14 +3,13 @@
 //! One-way notifications that the DLS receives from the client.
 
 use crate::actions::{FileWatch, InitActionContext, VersionOrdering,
-                     ContextDefinition, rpc_error_code};
+                     ContextDefinition};
 use crate::file_management::CanonPath;
 use crate::span::{Span};
 use crate::vfs::{Change, VfsSpan};
 use crate::lsp_data::*;
 use crate::logging::{debug, error};
 
-use jsonrpc::error::StandardError;
 use serde::{Serialize, Deserialize};
 
 use lsp_types::notification::ShowMessage;
@@ -149,13 +148,13 @@ impl BlockingNotificationAction for DidChangeTextDocument {
                     Change::ReplaceText {
                         // LSP sends UTF-16 code units based offsets and length
                         span: VfsSpan::from_utf16(
-                            Span::from_range(range, file_path.clone()),
+                            Span::from_range(range, canon_path.to_path_buf()),
                             i.range_length.map(u64::from),
                         ),
                         text: i.text.clone(),
                     }
                 } else {
-                    Change::AddFile { file: file_path.clone(), text: i.text.clone() }
+                    Change::AddFile { file: canon_path.to_path_buf(), text: i.text.clone() }
                 }
             })
             .collect();
@@ -237,7 +236,8 @@ impl BlockingNotificationAction for DidSaveTextDocument {
     ) -> Result<(), ResponseError> {
         let file_path = parse_file_path!(&params.text_document.uri, "on_save")?;
 
-        ctx.vfs.file_saved(&file_path).unwrap();
+        let canon_path = make_canon_path!(file_path.clone())?;
+        ctx.vfs.file_saved(&canon_path).unwrap();
 
         if ctx.config.lock().unwrap().analyse_on_save {
             ctx.isolated_analyze(&file_path, None, None, &out);
