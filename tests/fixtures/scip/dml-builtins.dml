@@ -1,0 +1,14 @@
+// Mock file used for scip tests
+
+dml 1.4;
+template device {}
+template bank {}
+template group {}
+template register {}
+template field {}
+template attribute {}
+template event {}
+template connect {}
+template interface {}
+template implement {}
+template port {}

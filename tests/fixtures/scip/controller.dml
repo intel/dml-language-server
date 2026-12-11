@@ -1,0 +1,37 @@
+// Mock file used for scip tests
+
+dml 1.4;
+device controller;
+bitorder le;
+import "channels.dml";
+
+bank regs {
+    group channel[i < 2] {
+        register status size 4 @ (4 * i) is counted {
+            field ready @ [0];
+            method update(uint64 amount) {
+                total = amount;
+            }
+        }
+    }
+}
+connect peer {
+    interface telemetry;
+}
+port monitor {
+    implement telemetry;
+}
+attribute enabled;
+event tick;
+hook(uint64) changed;
+in each counted { param threshold = 3; }
+
+session sample_t sample;
+session telemetry_interface_t reading;
+session struct { counter_t value; } snapshot;
+method copy_value(sample_t input) {
+    sample.value = reading.value;
+    snapshot.value = sample.value;
+    local sample_t copy = input;
+    sample.value = copy.value;
+}
