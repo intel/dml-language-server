@@ -29,7 +29,7 @@ use crate::file_management::{PathResolver, CanonPath};
 use crate::lint::{LintCfg, maybe_parse_lint_cfg};
 use crate::lsp_data;
 use crate::lsp_data::*;
-use crate::lsp_data::ls_util::{dls_to_range, dls_to_location};
+use crate::lsp_data::ls_util::dls_to_range;
 use crate::server::{Output, ServerToHandle, error_message,
                     Request, RequestId, SentRequest};
 use crate::server::message::RawResponse;
@@ -266,7 +266,8 @@ pub struct InitActionContext<O: Output> {
     pub cached_path_resolver: Arc<Mutex<Option<PathResolver>>>,
 
     // directly opened files
-    pub direct_opens: Arc<Mutex<HashMap<CanonPath, BTreeSet<Uri>>>>,
+    pub direct_opens: Arc<Mutex<OpenUris>>,
+    published_diagnostic_uris: Arc<Mutex<BTreeSet<Uri>>>,
     pub compilation_info: Arc<Mutex<CompilationInfoStorage>>,
 
     // Track the device contexts which we currently use for analysis
@@ -341,8 +342,23 @@ pub struct SourcedDMLError {
     pub source: &'static str,
 }
 
+type OpenUris = HashMap<CanonPath, BTreeSet<Uri>>;
+
+fn client_uri(path: &Path, opens: &OpenUris, origin: Option<(&Path, &Uri)>)
+              -> Result<Uri, UriGenerationError> {
+    origin.filter(|(source, _)| *source == path)
+        .map(|(_, uri)| uri)
+        .or_else(|| opens.get(path).and_then(BTreeSet::first))
+        .cloned().map_or_else(|| parse_uri(path.to_str().unwrap()), Ok)
+}
+
+fn client_location(span: &Span, opens: &OpenUris,
+                   origin: Option<(&Path, &Uri)>) -> Location {
+    Location::new(client_uri(&span.path(), opens, origin).unwrap(), dls_to_range(span.range))
+}
+
 impl SourcedDMLError {
-    pub fn to_diagnostic(&self) -> Diagnostic {
+    fn to_diagnostic(&self, opens: &OpenUris, file: &Path, uri: &Uri) -> Diagnostic {
         Diagnostic::new(
             dls_to_range(self.error.span.range),
             self.error.severity,
@@ -352,7 +368,7 @@ impl SourcedDMLError {
             Some(
                 self.error.related.iter().map(
                     |(span, desc)|DiagnosticRelatedInformation {
-                        location: dls_to_location(span),
+                        location: client_location(span, opens, Some((file, uri))),
                         message: desc.clone(),
                     }).collect()),
             None
@@ -389,6 +405,7 @@ impl <O: Output> InitActionContext<O> {
             jobs: Arc::default(),
             cached_path_resolver: Arc::default(),
             direct_opens: Arc::default(),
+            published_diagnostic_uris: Arc::default(),
             quiescent: Arc::new(AtomicBool::new(false)),
             prev_changes: Arc::default(),
             client_capabilities: Arc::new(client_capabilities),
@@ -424,6 +441,7 @@ impl <O: Output> InitActionContext<O> {
             workspace_roots: Arc::new(Mutex::new(Vec::new())),
             cached_path_resolver: Arc::new(Mutex::new(None)),
             direct_opens: Arc::default(),
+            published_diagnostic_uris: Arc::default(),
             compilation_info: Arc::new(Mutex::new(HashMap::new())),
             device_active_contexts: Arc::new(Mutex::new(HashSet::new())),
             previously_checked_contexts: Arc::new(Mutex::new(HashSet::new())),
@@ -450,6 +468,12 @@ impl <O: Output> InitActionContext<O> {
                 error!("Could not unload {} from VFS: {:?}", path.as_str(), err);
             }
         }
+    }
+
+    fn client_locations(&self, spans: Vec<Span>, source: PathBuf,
+                        uri: &Uri) -> Vec<Location> {
+        let opens = self.direct_opens.lock().unwrap();
+        spans.iter().map(|span| client_location(span, &opens, Some((&source, uri)))).collect()
     }
 
     fn register_direct_open(&self, path: Option<&CanonPath>, uri: &Uri) -> bool {
@@ -586,9 +610,9 @@ impl <O: Output> InitActionContext<O> {
             .collect();
         files.sort();
         let direct_opens = self.direct_opens.lock().unwrap();
+        let mut previous = self.published_diagnostic_uris.lock().unwrap();
+        let mut current = BTreeSet::new();
         for file in files {
-            let Some(canon_path) = CanonPath::from_path_buf(file.clone())
-            else { continue; };
             let mut sorted_errors: Vec<SourcedDMLError> =
                 isolated.get(file).into_iter().flatten().cloned()
                 .map(|e|e.with_source("dml"))
@@ -597,7 +621,7 @@ impl <O: Output> InitActionContext<O> {
                 .chain(
                     lint.get(file).into_iter().flatten()
                         .filter(|_|!config.lint_direct_only
-                                || direct_opens.contains_key(&canon_path)
+                                || direct_opens.contains_key(file.as_path())
                         ).cloned()
                         .map(|e|e.with_source("dml-lint")))
                 .collect();
@@ -618,16 +642,27 @@ impl <O: Output> InitActionContext<O> {
                         .cmp(&right.error.description))
                     .then_with(||left.source.cmp(right.source))
                     .then_with(||left.error.related.cmp(&right.error.related)));
-            match parse_uri(file.to_str().unwrap()) {
-                Ok(url) => notifier.notify_publish_diagnostics(
-                    PublishDiagnosticsParams::new(
-                        url,
-                        sorted_errors.iter()
-                            .map(SourcedDMLError::to_diagnostic).collect(),
-                        None)),
-                Err(e) => error!("Could not convert {:?} to Url; {}", file, e),
+            let fallback;
+            let uris = match direct_opens.get(file.as_path()) {
+                Some(uris) => uris,
+                None => match parse_uri(file.to_str().unwrap()) {
+                    Ok(uri) => { fallback = BTreeSet::from([uri]); &fallback }
+                    Err(err) => { error!("Could not convert {:?} to URI: {}", file, err); continue; }
+                },
+            };
+            for uri in uris {
+                previous.remove(uri);
+                if !sorted_errors.is_empty() { current.insert(uri.clone()); }
+                let diagnostics = sorted_errors.iter()
+                    .map(|err| err.to_diagnostic(&direct_opens, file, uri)).collect();
+                notifier.notify_publish_diagnostics(PublishDiagnosticsParams::new(
+                    uri.clone(), diagnostics, None));
             }
         }
+        for uri in previous.iter() {
+            notifier.notify_publish_diagnostics(PublishDiagnosticsParams::new(uri.clone(), vec![], None));
+        }
+        *previous = current;
         notifier.notify_end_diagnostics();
     }
 

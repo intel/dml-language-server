@@ -748,7 +748,7 @@ impl AnalysisStorage {
         // the error here
         self.get_isolated_analysis(path)
             .ok()
-            .map(|a|(a.clientpath.clone(), a.errors.clone()))
+            .map(|a|(path.to_path_buf(), a.errors.clone()))
     }
 
     pub fn gather_device_errors(&self, path: &CanonPath)

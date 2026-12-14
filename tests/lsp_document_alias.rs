@@ -141,6 +141,21 @@ fn check_definition(directory: &str, unsaved_edit: bool) {
 }
 
 #[test]
+fn workspace_symbol_preserves_exact_open_uri() {
+    let mut session = Session::new(false);
+    let uri = session.uri("alias", "%64evice.dml");
+    session.write("device.dml", PARAMS);
+    session.open(&uri, PARAMS, 1);
+    session.wait_for_analysis();
+    session.send(json!({"jsonrpc":"2.0", "id":"symbols", "method":"workspace/symbol",
+                        "params":{"query":"foo"}}).to_string());
+    let response = session.receive_until(|message| message["id"] == "symbols");
+    let symbols = response["result"].as_array().unwrap();
+    assert_eq!(symbols.len(), 1);
+    assert_eq!(symbols[0]["location"]["uri"], uri);
+}
+
+#[test]
 fn unsaved_definition_via_canonical_directory() {
     check_definition("real", true);
 }
@@ -293,6 +308,16 @@ fn duplicate_diagnostic(device_directory: &str, library_directories: &[&str]) {
     session.wait_for_analysis();
     for library in &libraries {
         assert_eq!(session.diagnostics.get(library), Some(&json!([])), "client must receive an explicit clear for {}", library);
+    }
+    if let [survivor, closing] = libraries.as_slice() {
+        session.change(&device, 3, json!({"text":device_text}));
+        session.wait_for_analysis();
+        assert!(!session.diagnostics[closing].as_array().unwrap().is_empty());
+        session.notify("textDocument/didClose", json!({"textDocument":{"uri":closing}}));
+        session.receive_until(|message| message["method"] == "textDocument/publishDiagnostics"
+                              && message["params"]["uri"] == *closing
+                              && message["params"]["diagnostics"] == json!([]));
+        assert!(!session.diagnostics[survivor].as_array().unwrap().is_empty());
     }
 }
 
