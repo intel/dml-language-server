@@ -440,6 +440,18 @@ impl <O: Output> InitActionContext<O> {
         }
     }
 
+    pub fn discard_overly_old_analysis(&self, max_age: std::time::Duration) {
+        if self.analysis_queue.has_work() { return; }
+        let open = self.direct_opens.lock().unwrap();
+        let discarded = self.analysis.lock().unwrap()
+            .discard_overly_old_analysis(max_age, |path| open.contains_key(path));
+        for path in discarded {
+            if let Err(err) = self.vfs.flush_file(&path) {
+                error!("Could not unload {} from VFS: {:?}", path.as_str(), err);
+            }
+        }
+    }
+
     fn register_direct_open(&self, path: Option<&CanonPath>, uri: &Uri) -> bool {
         let mut opens = self.direct_opens.lock().unwrap();
         if opens.values().any(|uris| uris.contains(uri)) {

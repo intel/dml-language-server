@@ -374,9 +374,7 @@ impl<O: Output> LsService<O> {
                     ctx.maybe_end_progress(&self.output);
                     if let Some(max_retain) = ctx.config.lock()
                         .unwrap().analysis_retain_duration {
-                            ctx.analysis.lock().unwrap()
-                                .discard_overly_old_analysis(
-                                    Duration::new(max_retain as u64, 0));
+                            ctx.discard_overly_old_analysis(Duration::new(max_retain as u64, 0));
                         }
                 }
             }

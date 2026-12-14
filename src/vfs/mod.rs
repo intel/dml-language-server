@@ -328,14 +328,15 @@ impl<T: FileLoader, U> VfsInternal<T, U> {
 
     fn flush_file(&self, path: &Path) -> Result<(), Error> {
         loop {
-            let mut pending_files = self.pending_files.lock().unwrap();
-            let mut files = self.files.lock().unwrap();
-            if !pending_files.contains_key(path) {
-                files.remove(path);
-                return Ok(());
+            {
+                let mut pending_files = self.pending_files.lock().unwrap();
+                if let Some(waiters) = pending_files.get_mut(path) {
+                    waiters.push(thread::current());
+                } else {
+                    self.files.lock().unwrap().remove(path);
+                    return Ok(());
+                }
             }
-
-            pending_files.get_mut(path).unwrap().push(thread::current());
             thread::park();
         }
     }

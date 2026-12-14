@@ -5,7 +5,7 @@
 # Change Log
 
 ## 0.9.24
-
+- The server will no longer discard overly-long analysises if they are relevant to a file directly opened by a client
 
 ## 0.9.23
 - The DLS now supports most type-level semantics and lookups
