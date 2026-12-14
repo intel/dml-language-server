@@ -79,15 +79,19 @@ impl BlockingNotificationAction for DidOpenTextDocument {
     ) -> Result<(), ResponseError> {
         debug!("on_open: {:?}", params.text_document.uri);
         let file_path = parse_file_path!(&params.text_document.uri, "on_open")?;
-        ctx.reset_change_version(&file_path);
-        if let Some(path) = CanonPath::from_path_buf(file_path.clone()) {
+        let canon_path = CanonPath::from_path_buf(file_path.clone());
+        if !ctx.register_direct_open(canon_path.as_ref(), &params.text_document.uri) {
+            return Ok(());
+        }
+        ctx.prev_changes.lock().unwrap().insert(params.text_document.uri.clone(),
+                            params.text_document.version);
+        if let Some(path) = canon_path {
             if ctx.vfs.set_file(&path, &params.text_document.text) {
                 ctx.analysis.lock().unwrap().mark_file_dirty(&path);
             }
         } else {
             ctx.vfs.set_file(&file_path, &params.text_document.text);
         }
-        ctx.add_direct_open(file_path.to_path_buf());
         if !ctx.config.lock().unwrap().analyse_on_save {
             ctx.isolated_analyze(&file_path, None, None, &out);
         }
@@ -103,8 +107,8 @@ impl BlockingNotificationAction for DidCloseTextDocument {
         out: O,
     ) -> Result<(), ResponseError> {
         debug!("on_close: {:?}", params.text_document.uri);
-        let file_path = parse_file_path!(&params.text_document.uri, "on_close")?;
-        ctx.remove_direct_open(file_path.to_path_buf());
+        parse_file_path!(&params.text_document.uri, "on_close")?;
+        ctx.remove_direct_open(&params.text_document.uri);
         ctx.report_errors(&out);
         Ok(())
     }
@@ -127,7 +131,7 @@ impl BlockingNotificationAction for DidChangeTextDocument {
         let canon_path = make_canon_path!(file_path.to_path_buf())?;
         let version_num = params.text_document.version;
 
-        match ctx.check_change_version(&file_path, version_num) {
+        match ctx.check_change_version(&params.text_document.uri, version_num) {
             VersionOrdering::Ok => {}
             VersionOrdering::Duplicate => return Ok(()),
             VersionOrdering::OutOfOrder => {

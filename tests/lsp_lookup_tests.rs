@@ -1478,6 +1478,73 @@ mod tests {
     }
 
     #[test]
+    fn client_open_and_close_of_indexed_import() {
+        use dls::server::BlockingNotificationAction;
+        use lsp_types::{notification::{DidCloseTextDocument, DidOpenTextDocument},
+                        DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+                        TextDocumentIdentifier, TextDocumentItem};
+
+        let mut setup = setup_test(&["duplicate_template_device.dml", "duplicate_template_import.dml"]);
+        setup.ctx.config.lock().unwrap().analyse_on_save = true;
+        let import = CanonPath::from_path_buf(setup.main_file.with_file_name("duplicate_template_import.dml")).unwrap();
+        let uri = dls::lsp_data::parse_uri(import.as_str()).unwrap();
+        let open = |text| DidOpenTextDocumentParams {
+            text_document: TextDocumentItem::new(uri.clone(), "dml".into(), 1, text),
+        };
+        DidOpenTextDocument::handle(open(std::fs::read_to_string(import.as_path()).unwrap()),
+                                    &mut setup.ctx, MockOutput).unwrap();
+        DidCloseTextDocument::handle(DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier::new(uri.clone()),
+        }, &mut setup.ctx, MockOutput).unwrap();
+        {
+            let analysis = setup.analysis.lock().unwrap();
+            assert!(analysis.has_isolated_analysis(&import));
+            assert!(analysis.device_analysis.contains_key(&setup.main_canon_path));
+        }
+        DidOpenTextDocument::handle(open("dml 1.4;\n".into()), &mut setup.ctx, MockOutput).unwrap();
+        let analysis = setup.analysis.lock().unwrap();
+        assert!(!analysis.has_isolated_analysis(&import));
+        assert!(!analysis.device_analysis.contains_key(&setup.main_canon_path));
+    }
+
+    #[test]
+    fn open_registry_preserves_exact_uris_until_each_closes() {
+        use dls::server::BlockingNotificationAction;
+        use lsp_types::{notification::{DidCloseTextDocument, DidOpenTextDocument},
+                        DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+                        TextDocumentIdentifier, TextDocumentItem, Uri};
+
+        let mut setup = setup_test(&["basic_lookup.dml"]);
+        let path = &setup.main_canon_path;
+        let original = dls::lsp_data::parse_uri(path.as_str()).unwrap();
+        let encoded: Uri = original.as_str().replace("basic_lookup.dml", "%62asic_lookup.dml")
+            .parse().unwrap();
+        let text = std::fs::read_to_string(path.as_path()).unwrap();
+        for uri in [&original, &encoded] {
+            DidOpenTextDocument::handle(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "dml".into(), 1, text.clone()),
+            }, &mut setup.ctx, MockOutput).unwrap();
+        }
+        {
+            let opens = setup.ctx.direct_opens.lock().unwrap();
+            let uris = &opens[path];
+            assert_eq!(uris.len(), 2);
+            assert!(uris.contains(&original) && uris.contains(&encoded));
+        }
+        for uri in [&original, &encoded] {
+            DidCloseTextDocument::handle(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier::new(uri.clone()),
+            }, &mut setup.ctx, MockOutput).unwrap();
+            let opens = setup.ctx.direct_opens.lock().unwrap();
+            if uri == &original {
+                assert_eq!(opens[path].iter().collect::<Vec<_>>(), vec![&encoded]);
+            } else {
+                assert!(!opens.contains_key(path));
+            }
+        }
+    }
+
+    #[test]
     fn test_basic_lookup_annotations() {
         init_logging();
         let setup = setup_test(&["basic_lookup.dml"]);

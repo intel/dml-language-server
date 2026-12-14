@@ -146,6 +146,20 @@ fn unsaved_definition_via_canonical_directory() {
 }
 
 #[test]
+fn duplicate_open_does_not_replace_text_or_version() {
+    let mut session = Session::new(false);
+    let uri = session.uri("real", "device.dml");
+    session.write("device.dml", PARAMS);
+    session.open(&uri, PARAMS, 1);
+    session.wait_for_analysis();
+    session.open(&uri, &PARAMS.replace("foo = a", "foo = b"), 100);
+    assert_eq!(session.definition(&uri, 2, 12)["range"]["start"]["line"], 3);
+    session.change(&uri, 2, json!({"text":PARAMS.replace("param a =", "\nparam a =")}));
+    session.wait_for_analysis();
+    assert_eq!(session.definition(&uri, 2, 12)["range"]["start"]["line"], 4);
+}
+
+#[test]
 fn unsaved_definition_via_symlink_directory() {
     check_definition("alias", true);
 }

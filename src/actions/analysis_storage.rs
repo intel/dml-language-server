@@ -455,12 +455,11 @@ impl AnalysisStorage {
     }
 
     pub fn discard_dependant_device_analysis(&mut self, path: &CanonPath) {
-        // There is probably a more rustic way to do this
-        let device_trigger_holder = self.device_triggers.clone();
-        self.device_analysis.retain(
-            |k, _| !device_trigger_holder.get(k)
-                .unwrap()
-                .contains(path));
+        if let Some(devices) = self.device_triggers.get(path) {
+            for device in devices {
+                self.device_analysis.remove(device);
+            }
+        }
     }
 
     pub fn update_analysis(&mut self, resolver: &PathResolver) {

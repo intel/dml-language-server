@@ -8,7 +8,7 @@ use crossbeam::channel;
 use serde::Deserialize;
 use serde_json::json;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::fs;
 use std::sync::atomic::AtomicBool;
@@ -266,7 +266,7 @@ pub struct InitActionContext<O: Output> {
     pub cached_path_resolver: Arc<Mutex<Option<PathResolver>>>,
 
     // directly opened files
-    pub direct_opens: Arc<Mutex<HashSet<CanonPath>>>,
+    pub direct_opens: Arc<Mutex<HashMap<CanonPath, BTreeSet<Uri>>>>,
     pub compilation_info: Arc<Mutex<CompilationInfoStorage>>,
 
     // Track the device contexts which we currently use for analysis
@@ -275,7 +275,7 @@ pub struct InitActionContext<O: Output> {
     // necessary
     previously_checked_contexts: Arc<Mutex<ActiveDeviceContexts>>,
 
-    prev_changes: Arc<Mutex<HashMap<PathBuf, i32>>>,
+    prev_changes: Arc<Mutex<HashMap<Uri, i32>>>,
 
     active_waits: Arc<Mutex<Vec<AnalysisStateWaitDefinition>>>,
 
@@ -423,7 +423,7 @@ impl <O: Output> InitActionContext<O> {
             quiescent: Arc::new(AtomicBool::new(false)),
             workspace_roots: Arc::new(Mutex::new(Vec::new())),
             cached_path_resolver: Arc::new(Mutex::new(None)),
-            direct_opens: Arc::new(Mutex::new(HashSet::new())),
+            direct_opens: Arc::default(),
             compilation_info: Arc::new(Mutex::new(HashMap::new())),
             device_active_contexts: Arc::new(Mutex::new(HashSet::new())),
             previously_checked_contexts: Arc::new(Mutex::new(HashSet::new())),
@@ -440,18 +440,29 @@ impl <O: Output> InitActionContext<O> {
         }
     }
 
-    fn add_direct_open(&self, path: PathBuf) {
-        // NOTE: from_path_buf already logs the error, no need to do it here
-        let Some(canon_path) = CanonPath::from_path_buf(path) else { return };
-        self.direct_opens.lock().unwrap().insert(canon_path);
+    fn register_direct_open(&self, path: Option<&CanonPath>, uri: &Uri) -> bool {
+        let mut opens = self.direct_opens.lock().unwrap();
+        if opens.values().any(|uris| uris.contains(uri)) {
+            error!("Ignoring duplicate didOpen for {} without a preceding didClose", uri.as_str());
+            return false;
+        }
+        if let Some(path) = path {
+            let uris = opens.entry(path.clone()).or_default();
+            if let Some(previous) = uris.first() {
+                error!("Opening the same file under multiple URIs is unsupported: {} and {}",
+                       previous.as_str(), uri.as_str());
+            }
+            uris.insert(uri.clone());
+        }
+        true
     }
 
-    fn remove_direct_open(&self, path: PathBuf) {
-        let Some(canon_path) = CanonPath::from_path_buf(path) else { return };
-        if !self.direct_opens.lock().unwrap().remove(&canon_path) {
-            debug!("Tried to remove a directly opened file ({:?}) \
-                    that wasnt tracked", canon_path);
-        }
+    fn remove_direct_open(&self, uri: &Uri) {
+        self.direct_opens.lock().unwrap().retain(|_, uris| {
+            uris.remove(uri);
+            !uris.is_empty()
+        });
+        self.prev_changes.lock().unwrap().remove(uri);
     }
 
     fn init(&mut self,
@@ -574,7 +585,7 @@ impl <O: Output> InitActionContext<O> {
                 .chain(
                     lint.get(file).into_iter().flatten()
                         .filter(|_|!config.lint_direct_only
-                                || direct_opens.contains(&canon_path)
+                                || direct_opens.contains_key(&canon_path)
                         ).cloned()
                         .map(|e|e.with_source("dml-lint")))
                 .collect();
@@ -1100,7 +1111,7 @@ impl <O: Output> InitActionContext<O> {
         let Some(canon_path) = CanonPath::from_path_buf(file.to_path_buf())
         else { return; };
         if config.suppress_imports
-            && !self.direct_opens.lock().unwrap().contains(&canon_path) {
+            && !self.direct_opens.lock().unwrap().contains_key(&canon_path) {
                 return;
             }
         let lint_config = self.lint_config.lock().unwrap().to_owned();
@@ -1154,17 +1165,15 @@ impl <O: Output> InitActionContext<O> {
     }
 
     /// See docs on VersionOrdering
-    fn check_change_version(&self, file_path: &Path,
+    fn check_change_version(&self, uri: &Uri,
                             version_num: i32) -> VersionOrdering {
-        let file_path = file_path.to_owned();
         let mut prev_changes = self.prev_changes.lock().unwrap();
 
-        if prev_changes.contains_key(&file_path) {
-            let prev_version = prev_changes[&file_path];
+        if let Some(&prev_version) = prev_changes.get(uri) {
             if version_num <= prev_version {
                 debug!(
                     "Out of order or duplicate change {:?}, prev: {}, current: {}",
-                    file_path, prev_version, version_num,
+                    uri, prev_version, version_num,
                 );
 
                 if version_num == prev_version {
@@ -1175,14 +1184,8 @@ impl <O: Output> InitActionContext<O> {
             }
         }
 
-        prev_changes.insert(file_path, version_num);
+        prev_changes.insert(uri.clone(), version_num);
         VersionOrdering::Ok
-    }
-
-    fn reset_change_version(&self, file_path: &Path) {
-        let file_path = file_path.to_owned();
-        let mut prev_changes = self.prev_changes.lock().unwrap();
-        prev_changes.remove(&file_path);
     }
 
     fn text_doc_pos_to_pos(&self,
