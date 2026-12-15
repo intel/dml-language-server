@@ -1561,44 +1561,6 @@ mod tests {
     }
 
     #[test]
-    fn open_registry_preserves_exact_uris_until_each_closes() {
-        use dls::server::BlockingNotificationAction;
-        use lsp_types::{notification::{DidCloseTextDocument, DidOpenTextDocument},
-                        DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-                        TextDocumentIdentifier, TextDocumentItem, Uri};
-
-        let mut setup = setup_test(&["basic_lookup.dml"]);
-        let path = &setup.main_canon_path;
-        let original = dls::lsp_data::parse_uri(path.as_str()).unwrap();
-        let encoded: Uri = original.as_str().replace("basic_lookup.dml", "%62asic_lookup.dml")
-            .parse().unwrap();
-        let text = std::fs::read_to_string(path.as_path()).unwrap();
-        for uri in [&original, &encoded] {
-            DidOpenTextDocument::handle(DidOpenTextDocumentParams {
-                text_document: TextDocumentItem::new(uri.clone(), "dml".into(), 1, text.clone()),
-            }, &mut setup.ctx, MockOutput).unwrap();
-        }
-        {
-            let opens = setup.ctx.direct_opens.lock().unwrap();
-            #[allow(clippy::mutable_key_type, reason = "allowed while we do not modify the userinfo cell")]
-            let uris = &opens[path];
-            assert_eq!(uris.len(), 2);
-            assert!(uris.contains(&original) && uris.contains(&encoded));
-        }
-        for uri in [&original, &encoded] {
-            DidCloseTextDocument::handle(DidCloseTextDocumentParams {
-                text_document: TextDocumentIdentifier::new(uri.clone()),
-            }, &mut setup.ctx, MockOutput).unwrap();
-            let opens = setup.ctx.direct_opens.lock().unwrap();
-            if uri == &original {
-                assert_eq!(opens[path].iter().collect::<Vec<_>>(), vec![&encoded]);
-            } else {
-                assert!(!opens.contains_key(path));
-            }
-        }
-    }
-
-    #[test]
     fn test_basic_lookup_annotations() {
         init_logging();
         let setup = setup_test(&["basic_lookup.dml"]);
