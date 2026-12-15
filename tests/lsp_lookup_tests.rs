@@ -1478,6 +1478,89 @@ mod tests {
     }
 
     #[test]
+    fn idle_eviction_preserves_open_files_and_retained_device_inputs() {
+        use std::time::Duration;
+        let workspace = tempfile::tempdir().unwrap();
+        let vfs = Arc::new(Vfs::new());
+        let (sender, _receiver) = crossbeam::channel::unbounded();
+        let storage = Arc::new(Mutex::new(AnalysisStorage::init(sender)));
+        let load = |name: &str, text: &str| {
+            let file = workspace.path().join(name);
+            std::fs::write(&file, text).unwrap();
+            load_isolated_analysis(&storage, &vfs, &file)
+        };
+        let shared = load("shared.dml", "dml 1.4;\nparam value = 1;\n");
+        let middle = load("middle.dml", "dml 1.4;\nimport \"shared.dml\";\n");
+        let active = load("active.dml", "dml 1.4;\ndevice active;\nimport \"middle.dml\";\n");
+        let idle = load("idle.dml", "dml 1.4;\ndevice idle;\nimport \"shared.dml\";\n");
+        let standalone = load("standalone.dml", "dml 1.4;\n");
+        storage.lock().unwrap().update_all_context_dependencies(
+            PathResolver::from(Some(workspace.path().to_owned())));
+        for root in [&active, &idle] { build_device_analysis_from_storage(&storage, root); }
+        let ctx = create_test_init_context::<MockOutput>(Arc::clone(&storage), Arc::clone(&vfs));
+        let open = |path: &CanonPath| {
+            ctx.direct_opens.lock().unwrap().entry(path.clone()).or_default()
+                .insert(dls::lsp_data::parse_uri(path.as_str()).unwrap());
+        };
+        let sweep = || ctx.discard_overly_old_analysis(Duration::from_secs(60));
+        let assert_cached = |path: &CanonPath, expected| {
+            assert_eq!(storage.lock().unwrap().has_isolated_analysis(path), expected, "analysis: {:?}", path);
+            assert_eq!(vfs.file_is_synced(path).is_ok(), expected, "VFS: {:?}", path);
+        };
+
+        open(&standalone);
+        storage.lock().unwrap().device_analysis.get_mut(&active).unwrap().timestamp = SystemTime::now();
+        sweep();
+        assert!(!storage.lock().unwrap().device_analysis.contains_key(&idle));
+        assert_cached(&idle, false);
+        assert!(storage.lock().unwrap().device_analysis.contains_key(&active));
+        for path in [&active, &middle, &shared, &standalone] { assert_cached(path, true); }
+
+        storage.lock().unwrap().device_analysis.get_mut(&active).unwrap().timestamp = SystemTime::UNIX_EPOCH;
+        for path in [&active, &shared] {
+            open(path);
+            sweep();
+            assert!(storage.lock().unwrap().device_analysis.contains_key(&active));
+            for input in [&active, &middle, &shared] { assert_cached(input, true); }
+            ctx.direct_opens.lock().unwrap().remove(path);
+        }
+        ctx.direct_opens.lock().unwrap().remove(&standalone);
+        sweep();
+        assert!(storage.lock().unwrap().device_analysis.is_empty());
+        for path in [&active, &middle, &shared, &standalone] { assert_cached(path, false); }
+    }
+
+    #[test]
+    fn client_open_and_close_of_indexed_import() {
+        use dls::server::BlockingNotificationAction;
+        use lsp_types::{notification::{DidCloseTextDocument, DidOpenTextDocument},
+                        DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+                        TextDocumentIdentifier, TextDocumentItem};
+
+        let mut setup = setup_test(&["duplicate_template_device.dml", "duplicate_template_import.dml"]);
+        setup.ctx.config.lock().unwrap().analyse_on_save = true;
+        let import = CanonPath::from_path_buf(setup.main_file.with_file_name("duplicate_template_import.dml")).unwrap();
+        let uri = dls::lsp_data::parse_uri(import.as_str()).unwrap();
+        let open = |text| DidOpenTextDocumentParams {
+            text_document: TextDocumentItem::new(uri.clone(), "dml".into(), 1, text),
+        };
+        DidOpenTextDocument::handle(open(std::fs::read_to_string(import.as_path()).unwrap()),
+                                    &mut setup.ctx, MockOutput).unwrap();
+        DidCloseTextDocument::handle(DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier::new(uri.clone()),
+        }, &mut setup.ctx, MockOutput).unwrap();
+        {
+            let analysis = setup.analysis.lock().unwrap();
+            assert!(analysis.has_isolated_analysis(&import));
+            assert!(analysis.device_analysis.contains_key(&setup.main_canon_path));
+        }
+        DidOpenTextDocument::handle(open("dml 1.4;\n".into()), &mut setup.ctx, MockOutput).unwrap();
+        let analysis = setup.analysis.lock().unwrap();
+        assert!(!analysis.has_isolated_analysis(&import));
+        assert!(!analysis.device_analysis.contains_key(&setup.main_canon_path));
+    }
+
+    #[test]
     fn test_basic_lookup_annotations() {
         init_logging();
         let setup = setup_test(&["basic_lookup.dml"]);

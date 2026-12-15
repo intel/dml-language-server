@@ -455,12 +455,11 @@ impl AnalysisStorage {
     }
 
     pub fn discard_dependant_device_analysis(&mut self, path: &CanonPath) {
-        // There is probably a more rustic way to do this
-        let device_trigger_holder = self.device_triggers.clone();
-        self.device_analysis.retain(
-            |k, _| !device_trigger_holder.get(k)
-                .unwrap()
-                .contains(path));
+        if let Some(devices) = self.device_triggers.get(path) {
+            for device in devices {
+                self.device_analysis.remove(device);
+            }
+        }
     }
 
     pub fn update_analysis(&mut self, resolver: &PathResolver) {
@@ -563,17 +562,36 @@ impl AnalysisStorage {
             analysis
         }
 
-    pub fn discard_overly_old_analysis(&mut self, max_age: Duration) {
+    pub fn discard_overly_old_analysis(&mut self, max_age: Duration,
+                                       is_open: impl Fn(&CanonPath) -> bool) -> HashSet<CanonPath> {
         let now = SystemTime::now();
-        for path in self.last_use.keys().cloned().collect::<Vec<CanonPath>>() {
-            if now.duration_since(*self.last_use.get(&path)
-                                  .unwrap().lock().unwrap())
-                .is_ok_and(|duration|duration > max_age) {
-                    info!("Discarded analysis of {} due to it being \
-                           unused for too long.", path.as_str());
-                    self.mark_file_dirty(&path);
-                }
+        let last_use = &self.last_use;
+        let expired = |path: &CanonPath, created: SystemTime| {
+            let used = last_use.get(path).map_or(created, |time| created.max(*time.lock().unwrap()));
+            now.duration_since(used).is_ok_and(|age| age > max_age)
+        };
+
+        // Retain analysises of files directly opened,
+        // or that a directly opened file depends on
+        self.device_analysis.retain(|path, device| {
+            !expired(path, device.timestamp) || is_open(path)
+                || device.stored.dependant_files.iter().any(&is_open)
+        });
+        let mut discarded: HashSet<_> = self.isolated_analysis.iter()
+            .filter(|(path, isolated)| expired(path, isolated.timestamp) && !is_open(path))
+            .map(|(path, _)| path.clone()).collect();
+        for (root, device) in &self.device_analysis {
+            if discarded.is_empty() { break; }
+            discarded.remove(root);
+            for input in &device.stored.dependant_files { discarded.remove(input); }
         }
+        for path in &discarded {
+            info!("Discarded unused analysis of {}", path.as_str());
+            self.isolated_analysis.remove(path);
+            self.lint_analysis.remove(path);
+            self.last_use.remove(path);
+        }
+        discarded
     }
 
     pub fn get_isolated_analysis<'a>(&'a self, path: &CanonPath) ->
@@ -607,6 +625,7 @@ impl AnalysisStorage {
             if analysis.is_err() {
                 trace!("Failed to find device analysis");
             } else {
+                self.update_last_use(path);
                 for p in self.dependencies.get(path)
                     .map_or_else(||vec![],
                                  |map|map.values().collect())
@@ -729,7 +748,7 @@ impl AnalysisStorage {
         // the error here
         self.get_isolated_analysis(path)
             .ok()
-            .map(|a|(a.clientpath.clone(), a.errors.clone()))
+            .map(|a|(path.to_path_buf(), a.errors.clone()))
     }
 
     pub fn gather_device_errors(&self, path: &CanonPath)

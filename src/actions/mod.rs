@@ -8,7 +8,7 @@ use crossbeam::channel;
 use serde::Deserialize;
 use serde_json::json;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::fs;
 use std::sync::atomic::AtomicBool;
@@ -29,7 +29,7 @@ use crate::file_management::{PathResolver, CanonPath};
 use crate::lint::{LintCfg, maybe_parse_lint_cfg};
 use crate::lsp_data;
 use crate::lsp_data::*;
-use crate::lsp_data::ls_util::{dls_to_range, dls_to_location};
+use crate::lsp_data::ls_util::dls_to_range;
 use crate::server::{Output, ServerToHandle, error_message,
                     Request, RequestId, SentRequest};
 use crate::server::message::RawResponse;
@@ -66,9 +66,9 @@ macro_rules! wait_for_device_path {
 
 macro_rules! make_canon_path {
     ($path: expr) => {
-        CanonPath::try_from_path_buf($path)
-            .map_err(|e|ResponseError::Message(
-                rpc_error_code(StandardError::InternalError),
+        $crate::file_management::CanonPath::try_from_path_buf($path)
+            .map_err(|e|$crate::server::ResponseError::Message(
+                $crate::actions::rpc_error_code(jsonrpc::error::StandardError::InternalError),
                 format!("Could not canonicalize file path: '{}'", e)))
     }
 }
@@ -266,7 +266,8 @@ pub struct InitActionContext<O: Output> {
     pub cached_path_resolver: Arc<Mutex<Option<PathResolver>>>,
 
     // directly opened files
-    pub direct_opens: Arc<Mutex<HashSet<CanonPath>>>,
+    pub direct_opens: Arc<Mutex<OpenUris>>,
+    published_diagnostic_uris: Arc<Mutex<BTreeSet<Uri>>>,
     pub compilation_info: Arc<Mutex<CompilationInfoStorage>>,
 
     // Track the device contexts which we currently use for analysis
@@ -275,7 +276,7 @@ pub struct InitActionContext<O: Output> {
     // necessary
     previously_checked_contexts: Arc<Mutex<ActiveDeviceContexts>>,
 
-    prev_changes: Arc<Mutex<HashMap<PathBuf, i32>>>,
+    prev_changes: Arc<Mutex<HashMap<Uri, i32>>>,
 
     active_waits: Arc<Mutex<Vec<AnalysisStateWaitDefinition>>>,
 
@@ -341,8 +342,23 @@ pub struct SourcedDMLError {
     pub source: &'static str,
 }
 
+type OpenUris = HashMap<CanonPath, BTreeSet<Uri>>;
+
+fn client_uri(path: &Path, opens: &OpenUris, origin: Option<(&Path, &Uri)>)
+              -> Result<Uri, UriGenerationError> {
+    origin.filter(|(source, _)| *source == path)
+        .map(|(_, uri)| uri)
+        .or_else(|| opens.get(path).and_then(BTreeSet::first))
+        .cloned().map_or_else(|| parse_uri(path.to_str().unwrap()), Ok)
+}
+
+fn client_location(span: &Span, opens: &OpenUris,
+                   origin: Option<(&Path, &Uri)>) -> Location {
+    Location::new(client_uri(&span.path(), opens, origin).unwrap(), dls_to_range(span.range))
+}
+
 impl SourcedDMLError {
-    pub fn to_diagnostic(&self) -> Diagnostic {
+    fn to_diagnostic(&self, opens: &OpenUris, file: &Path, uri: &Uri) -> Diagnostic {
         Diagnostic::new(
             dls_to_range(self.error.span.range),
             self.error.severity,
@@ -352,7 +368,7 @@ impl SourcedDMLError {
             Some(
                 self.error.related.iter().map(
                     |(span, desc)|DiagnosticRelatedInformation {
-                        location: dls_to_location(span),
+                        location: client_location(span, opens, Some((file, uri))),
                         message: desc.clone(),
                     }).collect()),
             None
@@ -389,6 +405,7 @@ impl <O: Output> InitActionContext<O> {
             jobs: Arc::default(),
             cached_path_resolver: Arc::default(),
             direct_opens: Arc::default(),
+            published_diagnostic_uris: Arc::default(),
             quiescent: Arc::new(AtomicBool::new(false)),
             prev_changes: Arc::default(),
             client_capabilities: Arc::new(client_capabilities),
@@ -423,7 +440,8 @@ impl <O: Output> InitActionContext<O> {
             quiescent: Arc::new(AtomicBool::new(false)),
             workspace_roots: Arc::new(Mutex::new(Vec::new())),
             cached_path_resolver: Arc::new(Mutex::new(None)),
-            direct_opens: Arc::new(Mutex::new(HashSet::new())),
+            direct_opens: Arc::default(),
+            published_diagnostic_uris: Arc::default(),
             compilation_info: Arc::new(Mutex::new(HashMap::new())),
             device_active_contexts: Arc::new(Mutex::new(HashSet::new())),
             previously_checked_contexts: Arc::new(Mutex::new(HashSet::new())),
@@ -440,18 +458,48 @@ impl <O: Output> InitActionContext<O> {
         }
     }
 
-    fn add_direct_open(&self, path: PathBuf) {
-        // NOTE: from_path_buf already logs the error, no need to do it here
-        let Some(canon_path) = CanonPath::from_path_buf(path) else { return };
-        self.direct_opens.lock().unwrap().insert(canon_path);
+    pub fn discard_overly_old_analysis(&self, max_age: std::time::Duration) {
+        if self.analysis_queue.has_work() { return; }
+        let open = self.direct_opens.lock().unwrap();
+        let discarded = self.analysis.lock().unwrap()
+            .discard_overly_old_analysis(max_age, |path| open.contains_key(path));
+        for path in discarded {
+            if let Err(err) = self.vfs.flush_file(&path) {
+                error!("Could not unload {} from VFS: {:?}", path.as_str(), err);
+            }
+        }
     }
 
-    fn remove_direct_open(&self, path: PathBuf) {
-        let Some(canon_path) = CanonPath::from_path_buf(path) else { return };
-        if !self.direct_opens.lock().unwrap().remove(&canon_path) {
-            debug!("Tried to remove a directly opened file ({:?}) \
-                    that wasnt tracked", canon_path);
+    fn client_locations(&self, spans: Vec<Span>, source: PathBuf,
+                        uri: &Uri) -> Vec<Location> {
+        let opens = self.direct_opens.lock().unwrap();
+        spans.iter().map(|span| client_location(span, &opens, Some((&source, uri)))).collect()
+    }
+
+    #[allow(clippy::mutable_key_type, reason = "allowed while we do not modify the userinfo cell")]
+    fn register_direct_open(&self, path: Option<&CanonPath>, uri: &Uri) -> bool {
+        let mut opens = self.direct_opens.lock().unwrap();
+        if opens.values().any(|uris| uris.contains(uri)) {
+            error!("Ignoring duplicate didOpen for {} without a preceding didClose", uri.as_str());
+            return false;
         }
+        if let Some(path) = path {
+            let uris = opens.entry(path.clone()).or_default();
+            if let Some(previous) = uris.first() {
+                error!("Opening the same file under multiple URIs is unsupported: {} and {}",
+                       previous.as_str(), uri.as_str());
+            }
+            uris.insert(uri.clone());
+        }
+        true
+    }
+
+    fn remove_direct_open(&self, uri: &Uri) {
+        self.direct_opens.lock().unwrap().retain(|_, uris| {
+            uris.remove(uri);
+            !uris.is_empty()
+        });
+        self.prev_changes.lock().unwrap().remove(uri);
     }
 
     fn init(&mut self,
@@ -540,6 +588,7 @@ impl <O: Output> InitActionContext<O> {
         }
     }
 
+    #[allow(clippy::mutable_key_type, reason = "allowed while we do not modify the userinfo cell")]
     pub fn report_errors(&self, output: &O) {
         self.update_analysis();
         let filter = Some(self.device_active_contexts.lock().unwrap().clone());
@@ -563,9 +612,9 @@ impl <O: Output> InitActionContext<O> {
             .collect();
         files.sort();
         let direct_opens = self.direct_opens.lock().unwrap();
+        let mut previous = self.published_diagnostic_uris.lock().unwrap();
+        let mut current = BTreeSet::new();
         for file in files {
-            let Some(canon_path) = CanonPath::from_path_buf(file.clone())
-            else { continue; };
             let mut sorted_errors: Vec<SourcedDMLError> =
                 isolated.get(file).into_iter().flatten().cloned()
                 .map(|e|e.with_source("dml"))
@@ -574,7 +623,7 @@ impl <O: Output> InitActionContext<O> {
                 .chain(
                     lint.get(file).into_iter().flatten()
                         .filter(|_|!config.lint_direct_only
-                                || direct_opens.contains(&canon_path)
+                                || direct_opens.contains_key(file.as_path())
                         ).cloned()
                         .map(|e|e.with_source("dml-lint")))
                 .collect();
@@ -595,16 +644,27 @@ impl <O: Output> InitActionContext<O> {
                         .cmp(&right.error.description))
                     .then_with(||left.source.cmp(right.source))
                     .then_with(||left.error.related.cmp(&right.error.related)));
-            match parse_uri(file.to_str().unwrap()) {
-                Ok(url) => notifier.notify_publish_diagnostics(
-                    PublishDiagnosticsParams::new(
-                        url,
-                        sorted_errors.iter()
-                            .map(SourcedDMLError::to_diagnostic).collect(),
-                        None)),
-                Err(e) => error!("Could not convert {:?} to Url; {}", file, e),
+            let fallback;
+            let uris = match direct_opens.get(file.as_path()) {
+                Some(uris) => uris,
+                None => match parse_uri(file.to_str().unwrap()) {
+                    Ok(uri) => { fallback = BTreeSet::from([uri]); &fallback }
+                    Err(err) => { error!("Could not convert {:?} to URI: {}", file, err); continue; }
+                },
+            };
+            for uri in uris {
+                previous.remove(uri);
+                if !sorted_errors.is_empty() { current.insert(uri.clone()); }
+                let diagnostics = sorted_errors.iter()
+                    .map(|err| err.to_diagnostic(&direct_opens, file, uri)).collect();
+                notifier.notify_publish_diagnostics(PublishDiagnosticsParams::new(
+                    uri.clone(), diagnostics, None));
             }
         }
+        for uri in previous.iter() {
+            notifier.notify_publish_diagnostics(PublishDiagnosticsParams::new(uri.clone(), vec![], None));
+        }
+        *previous = current;
         notifier.notify_end_diagnostics();
     }
 
@@ -1100,7 +1160,7 @@ impl <O: Output> InitActionContext<O> {
         let Some(canon_path) = CanonPath::from_path_buf(file.to_path_buf())
         else { return; };
         if config.suppress_imports
-            && !self.direct_opens.lock().unwrap().contains(&canon_path) {
+            && !self.direct_opens.lock().unwrap().contains_key(&canon_path) {
                 return;
             }
         let lint_config = self.lint_config.lock().unwrap().to_owned();
@@ -1154,17 +1214,15 @@ impl <O: Output> InitActionContext<O> {
     }
 
     /// See docs on VersionOrdering
-    fn check_change_version(&self, file_path: &Path,
+    fn check_change_version(&self, uri: &Uri,
                             version_num: i32) -> VersionOrdering {
-        let file_path = file_path.to_owned();
         let mut prev_changes = self.prev_changes.lock().unwrap();
 
-        if prev_changes.contains_key(&file_path) {
-            let prev_version = prev_changes[&file_path];
+        if let Some(&prev_version) = prev_changes.get(uri) {
             if version_num <= prev_version {
                 debug!(
                     "Out of order or duplicate change {:?}, prev: {}, current: {}",
-                    file_path, prev_version, version_num,
+                    uri, prev_version, version_num,
                 );
 
                 if version_num == prev_version {
@@ -1175,14 +1233,8 @@ impl <O: Output> InitActionContext<O> {
             }
         }
 
-        prev_changes.insert(file_path, version_num);
+        prev_changes.insert(uri.clone(), version_num);
         VersionOrdering::Ok
-    }
-
-    fn reset_change_version(&self, file_path: &Path) {
-        let file_path = file_path.to_owned();
-        let mut prev_changes = self.prev_changes.lock().unwrap();
-        prev_changes.remove(&file_path);
     }
 
     fn text_doc_pos_to_pos(&self,
@@ -1194,11 +1246,12 @@ impl <O: Output> InitActionContext<O> {
             .ok()?;
         // run this through pos_to_span once to get the word range, then return
         // the front of it
-        Some(self.convert_pos_to_span(file_path, params.position)
+        let canon_path = CanonPath::from_path_buf(file_path)?;
+        Some(self.convert_pos_to_span(canon_path, params.position)
              .start_position())
     }
 
-    fn convert_pos_to_span(&self, file_path: PathBuf, pos: Position) -> Span {
+    fn convert_pos_to_span(&self, file_path: CanonPath, pos: Position) -> Span {
         trace!("convert_pos_to_span: {:?} {:?}", file_path, pos);
 
         let pos = ls_util::position_to_dls(pos);
@@ -1211,7 +1264,7 @@ impl <O: Output> InitActionContext<O> {
         Span::from_positions(
             span::Position::new(pos.row, start),
             span::Position::new(pos.row, end),
-            file_path,
+            file_path.to_path_buf(),
         )
     }
 

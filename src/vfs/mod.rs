@@ -218,7 +218,8 @@ impl<U> Vfs<U> {
         self.0.has_changes()
     }
 
-    pub fn set_file(&self, path: &Path, text: &str) {
+    /// Returns true if this replaced cached contents that differed from `text`.
+    pub fn set_file(&self, path: &Path, text: &str) -> bool {
         self.0.set_file(path, text)
     }
 
@@ -327,14 +328,15 @@ impl<T: FileLoader, U> VfsInternal<T, U> {
 
     fn flush_file(&self, path: &Path) -> Result<(), Error> {
         loop {
-            let mut pending_files = self.pending_files.lock().unwrap();
-            let mut files = self.files.lock().unwrap();
-            if !pending_files.contains_key(path) {
-                files.remove(path);
-                return Ok(());
+            {
+                let mut pending_files = self.pending_files.lock().unwrap();
+                if let Some(waiters) = pending_files.get_mut(path) {
+                    waiters.push(thread::current());
+                } else {
+                    self.files.lock().unwrap().remove(path);
+                    return Ok(());
+                }
             }
-
-            pending_files.get_mut(path).unwrap().push(thread::current());
             thread::park();
         }
     }
@@ -374,7 +376,7 @@ impl<T: FileLoader, U> VfsInternal<T, U> {
         Ok(())
     }
 
-    fn set_file(&self, path: &Path, text: &str) {
+    fn set_file(&self, path: &Path, text: &str) -> bool {
         let file = File {
             kind: FileKind::Text(TextFile {
                 text: text.to_owned(),
@@ -388,8 +390,9 @@ impl<T: FileLoader, U> VfsInternal<T, U> {
             let mut pending_files = self.pending_files.lock().unwrap();
             let mut files = self.files.lock().unwrap();
             if !pending_files.contains_key(path) {
-                files.insert(path.to_owned(), file);
-                return;
+                return files.insert(path.to_owned(), file).is_some_and(|previous| {
+                    !matches!(previous.kind, FileKind::Text(old) if old.text == text)
+                });
             }
 
             pending_files.get_mut(path).unwrap().push(thread::current());

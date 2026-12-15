@@ -202,15 +202,14 @@ fn subsymbol_to_document_symbol(sub: &SubSymbol) -> DocumentSymbol {
     }
 }
 
-fn simplesymbol_to_workspace_symbol(parent_name: &str,
+fn simplesymbol_to_workspace_symbol(parent_name: &str, uri: &Uri,
                                     simple: &SimpleSymbol) -> WorkspaceSymbol {
     WorkspaceSymbol {
         name: simple.get_name(),
         container_name: Some(parent_name.to_string()),
         kind: structure_to_symbolkind(simple.kind()),
         tags: None,
-        location: OneOf::Left(ls_util::dls_to_location(
-            simple.loc_span())),
+        location: OneOf::Left(Location::new(uri.clone(), ls_util::dls_to_range(simple.loc_span().range))),
         data: None,
     }
 }
@@ -250,7 +249,7 @@ fn context_to_document_symbol(context: &SymbolContext) -> DocumentSymbol {
     }
 }
 
-fn context_to_workspace_symbols_aux(context: &SymbolContext,
+fn context_to_workspace_symbols(context: &SymbolContext, uri: &Uri,
                                     parent_name: Option<&str>,
                                     symbols: &mut Vec<WorkspaceSymbol>) {
     // Note: This is probably slightly inefficient for simple contexts,
@@ -269,7 +268,7 @@ fn context_to_workspace_symbols_aux(context: &SymbolContext,
         container_name: parent_name.map(|name|name.to_string()),
         kind: context_to_symbolkind(context),
         tags: None,
-        location: OneOf::Left(ls_util::dls_to_location(loc)),
+        location: OneOf::Left(Location::new(uri.clone(), ls_util::dls_to_range(loc.range))),
         data: None,
     });
 
@@ -278,17 +277,12 @@ fn context_to_workspace_symbols_aux(context: &SymbolContext,
             continue;
         }
         match child {
-            SubSymbol::Context(con) => context_to_workspace_symbols_aux(
-                con, Some(&full_name), symbols),
+            SubSymbol::Context(con) => context_to_workspace_symbols(
+                con, uri, Some(&full_name), symbols),
             SubSymbol::Simple(simple) => symbols.push(
-                simplesymbol_to_workspace_symbol(&full_name, simple)),
+                simplesymbol_to_workspace_symbol(&full_name, uri, simple)),
         };
     }
-}
-
-fn context_to_workspace_symbols(context: &SymbolContext,
-                                symbols: &mut Vec<WorkspaceSymbol>) {
-    context_to_workspace_symbols_aux(context, None, symbols);
 }
 
 impl RequestAction for WorkspaceSymbolRequest {
@@ -306,13 +300,14 @@ impl RequestAction for WorkspaceSymbolRequest {
         ctx: InitActionContext<O>,
         params: Self::Params,
     ) -> Result<Self::Response, ResponseError> {
+        let opens = ctx.direct_opens.lock().unwrap().clone();
         let analysis = ctx.analysis.lock().unwrap();
         let mut workspace_symbols = vec![];
-        for context in analysis.all_isolated_analysises().values()
-            .map(|i|&i.top_context) {
-                context_to_workspace_symbols(context,
-                                             &mut workspace_symbols);
+        for (path, isolated) in analysis.all_isolated_analysises() {
+            if let Ok(uri) = super::client_uri(path, &opens, None) {
+                context_to_workspace_symbols(&isolated.top_context, &uri, None, &mut workspace_symbols);
             }
+        }
         Ok(Some(WorkspaceSymbolResponse::Nested(
             workspace_symbols.into_iter()
                 .filter(|sym|sym.name.contains(&params.query)).collect()
@@ -444,9 +439,8 @@ impl RequestAction for GotoImplementation {
         
         match implementations_at_fp(&ctx, &fp, &mut limitations) {
             Ok(locs) => {
-                let lsp_locations: Vec<_> = locs.into_iter()
-                    .map(|l|ls_util::dls_to_location(&l))
-                    .collect();
+                let lsp_locations = ctx.client_locations(
+                    locs, fp.path(), &params.text_document_position_params.text_document.uri);
                 debug!("Requested implementations are {:?}", lsp_locations);
                 Ok(response_maybe_with_limitations(
                     // NOTE: this ends up being the client-path, which is
@@ -502,9 +496,8 @@ impl RequestAction for GotoDeclaration {
         let mut limitations = HashSet::new();
         match declarations_at_fp(&ctx, &fp, &mut limitations) {
             Ok(locs) => {
-                let lsp_locations = locs.into_iter()
-                    .map(|l|ls_util::dls_to_location(&l))
-                    .collect();
+                let lsp_locations = ctx.client_locations(
+                    locs, fp.path(), &params.text_document_position_params.text_document.uri);
                 trace!("Requested declarations are {:?}", lsp_locations);
                 Ok(response_maybe_with_limitations(
                     &fp.path(),
@@ -559,9 +552,8 @@ impl RequestAction for GotoDefinition {
         let mut limitations = HashSet::new();
         match definitions_at_fp(&ctx, &fp, &mut limitations) {
             Ok(locs) => {
-                let lsp_locations: Vec<_> = locs.into_iter()
-                    .map(|l|ls_util::dls_to_location(&l))
-                    .collect();
+                let lsp_locations = ctx.client_locations(
+                    locs, fp.path(), &params.text_document_position_params.text_document.uri);
                 Ok(response_maybe_with_limitations(
                     &fp.path(),
                     Some(GotoDefinitionResponse::Array(lsp_locations)),
@@ -612,9 +604,8 @@ impl RequestAction for GotoTypeDefinition {
         let mut limitations = HashSet::new();
         match type_definitions_at_fp(&ctx, &fp, &mut limitations) {
             Ok(locations) => {
-                let locations = locations.into_iter()
-                    .map(|location|ls_util::dls_to_location(&location))
-                    .collect();
+                let locations = ctx.client_locations(
+                    locations, fp.path(), &params.text_document_position_params.text_document.uri);
                 Ok(response_maybe_with_limitations(
                     &fp.path(),
                     Some(GotoTypeDefinitionResponse::Array(locations)),
@@ -667,9 +658,8 @@ impl RequestAction for References {
         let mut limitations = HashSet::new();
         match references_at_fp(&ctx, &fp, &mut limitations) {
             Ok(locs) => {
-                let lsp_locations: Vec<_> = locs.into_iter()
-                    .map(|l|ls_util::dls_to_location(&l))
-                    .collect();
+                let lsp_locations = ctx.client_locations(
+                    locs, fp.path(), &params.text_document_position.text_document.uri);
                 trace!("Requested references are {:?}", lsp_locations);
                 Ok(response_maybe_with_limitations(
                     &fp.path(),
@@ -994,6 +984,7 @@ impl RequestAction for GetKnownContextsRequest {
                     })
                     .collect()
             };
+        let opens = ctx.direct_opens.lock().unwrap();
         Ok(contexts.into_iter().filter_map(
             |(context, b, r)|
             if let ContextDefinition::Device(dev) = context {
@@ -1003,7 +994,7 @@ impl RequestAction for GetKnownContextsRequest {
             })
            .filter_map(
                |(path, b, r)|
-               parse_uri(path.as_str())
+               super::client_uri(&path, &opens, None)
                    .map_or_else(
                     |e|{
                         internal_error!("Wanted to report a device context which could not be converted to an URI; {}", e);

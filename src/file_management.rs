@@ -14,6 +14,10 @@ use std::cell::RefCell;
 #[derive(Debug, Clone, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct CanonPath(PathBuf);
 
+impl std::borrow::Borrow<Path> for CanonPath {
+    fn borrow(&self) -> &Path { self.as_path() }
+}
+
 impl Deref for CanonPath {
     type Target = PathBuf;
     fn deref(&self) -> &PathBuf {
