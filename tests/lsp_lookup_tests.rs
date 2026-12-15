@@ -1580,6 +1580,7 @@ mod tests {
         }
         {
             let opens = setup.ctx.direct_opens.lock().unwrap();
+            #[allow(clippy::mutable_key_type, reason = "allowed while we do not modify the userinfo cell")]
             let uris = &opens[path];
             assert_eq!(uris.len(), 2);
             assert!(uris.contains(&original) && uris.contains(&encoded));

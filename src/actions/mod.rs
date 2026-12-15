@@ -476,6 +476,7 @@ impl <O: Output> InitActionContext<O> {
         spans.iter().map(|span| client_location(span, &opens, Some((&source, uri)))).collect()
     }
 
+    #[allow(clippy::mutable_key_type, reason = "allowed while we do not modify the userinfo cell")]
     fn register_direct_open(&self, path: Option<&CanonPath>, uri: &Uri) -> bool {
         let mut opens = self.direct_opens.lock().unwrap();
         if opens.values().any(|uris| uris.contains(uri)) {
@@ -587,6 +588,7 @@ impl <O: Output> InitActionContext<O> {
         }
     }
 
+    #[allow(clippy::mutable_key_type, reason = "allowed while we do not modify the userinfo cell")]
     pub fn report_errors(&self, output: &O) {
         self.update_analysis();
         let filter = Some(self.device_active_contexts.lock().unwrap().clone());
