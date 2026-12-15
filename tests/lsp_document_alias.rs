@@ -1,6 +1,9 @@
-#![cfg(unix)]
+//  © 2024 Intel Corporation
+//  SPDX-License-Identifier: Apache-2.0 and MIT
 
-use std::{fs, io::{BufReader, Write}, os::unix::fs::symlink,
+#![cfg(any(unix, windows))]
+
+use std::{fs, io::{BufReader, Write},
           process::{Child, Command, Stdio}, thread, time::Duration};
 
 use crossbeam::channel::{unbounded, Receiver};
@@ -20,7 +23,14 @@ impl Session {
     let workspace = tempfile::tempdir().unwrap();
     let real = workspace.path().join("real");
     fs::create_dir(&real).unwrap();
-    symlink(&real, workspace.path().join("alias")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, workspace.path().join("alias")).unwrap();
+    #[cfg(windows)]
+    {
+        let output = Command::new("cmd.exe").args(["/d", "/c", "mklink", "/J", "alias", "real"])
+            .current_dir(workspace.path()).output().expect("run mklink /J");
+        assert!(output.status.success(), "could not create directory junction: {:?}", output);
+    }
     let workspace_path = real.to_str().unwrap();
     let workspace_uri = parse_uri(workspace.path().to_str().unwrap()).unwrap();
 
