@@ -36,6 +36,7 @@ impl Session {
 
     let mut server = Command::new(env!("CARGO_BIN_EXE_dls"))
         .current_dir(&real).stdin(Stdio::piped()).stdout(Stdio::piped())
+        .stderr(fs::File::create(workspace.path().join("dls.stderr")).unwrap())
         .spawn().expect("start DLS");
     let mut stdout = BufReader::new(server.stdout.take().unwrap());
     let (output, messages) = unbounded();
@@ -122,11 +123,18 @@ impl Drop for Session {
     fn drop(&mut self) {
         if thread::panicking() {
             let _ = self.server.kill();
-            let _ = self.server.wait();
         } else {
             self.send(cmd::shutdown().to_string());
             self.send(cmd::exit().to_string());
-            assert!(self.server.wait().unwrap().success(), "DLS did not exit cleanly");
+        }
+        let status = self.server.wait();
+        if let Ok(stderr) = fs::read(self.workspace.path().join("dls.stderr")) {
+            if !stderr.is_empty() {
+                eprintln!("DLS stderr:\n{}", String::from_utf8_lossy(&stderr));
+            }
+        }
+        if !thread::panicking() {
+            assert!(status.unwrap().success(), "DLS did not exit cleanly");
         }
     }
 }
